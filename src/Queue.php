@@ -754,18 +754,26 @@ class Queue
         $deadline = microtime(true) + 10;
 
         do {
-            if (@msg_send(
-                $this->queue,
-                WorkerManager::TYPE_JOB,
-                $job,
-                true,
-                false,
-                $errno
-            )) {
-                return $this;
+            // The application error handler turns every php warning (also with @) into an
+            // ErrorException: a full queue (EAGAIN) must not terminate the queue process.
+            try {
+                if (msg_send(
+                    $this->queue,
+                    WorkerManager::TYPE_JOB,
+                    $job,
+                    true,
+                    false,
+                    $errno
+                )) {
+                    return $this;
+                }
+            } catch (\Throwable $e) {
+                if (0 === $errno && false !== stripos($e->getMessage(), 'temporarily unavailable')) {
+                    $errno = defined('MSG_EAGAIN') ? MSG_EAGAIN : 11;
+                }
             }
 
-            if (MSG_EAGAIN !== $errno) {
+            if ((defined('MSG_EAGAIN') ? MSG_EAGAIN : 11) !== $errno) {
                 break;
             }
 
