@@ -56,6 +56,13 @@ class WorkerManager
 
     protected $queue;
 
+    /**
+     * Timestamp of the last heartbeat file update.
+     *
+     * @var int
+     */
+    protected $last_heartbeat = 0;
+
     protected $onhold = [];
 
     protected $factory;
@@ -299,22 +306,24 @@ class WorkerManager
     protected function main(): void
     {
         while ($this->loop()) {
+            $this->heartbeat();
+
             if (count($this->onhold) > 0) {
                 usleep(200);
                 $this->processLocalQueue();
             }
 
-            if (
-                msg_receive(
-                    $this->queue,
-                    0,
-                    $type,
-                    16384,
-                    $msg,
-                    true,
-                    MSG_IPC_NOWAIT | MSG_NOERROR
-                )
-            ) {
+            $received = msg_receive(
+                $this->queue,
+                0,
+                $type,
+                16384,
+                $msg,
+                true,
+                MSG_IPC_NOWAIT | MSG_NOERROR
+            );
+
+            if ($received) {
                 $this->logger->debug(
                     'received systemv message type ['.$type.']',
                     ['category' => get_class($this)]
@@ -338,6 +347,9 @@ class WorkerManager
                             ['category' => get_class($this)]
                         );
                 }
+            } else {
+                // Keine Nachricht vorhanden: nicht im Busy-Loop drehen (CPU-Throttling im Container).
+                usleep(20000);
             }
         }
     }
@@ -708,5 +720,22 @@ class WorkerManager
         }
 
         return $sent;
+    }
+
+    /**
+     * Touch the heartbeat file (used by the Kubernetes liveness probe).
+     *
+     * A manager which is blocked (e.g. in msg_send) stops updating the file.
+     */
+    protected function heartbeat(): void
+    {
+        $now = time();
+
+        if ($now === $this->last_heartbeat) {
+            return;
+        }
+
+        $this->last_heartbeat = $now;
+        @touch(sys_get_temp_dir().'/manager-alive');
     }
 }
