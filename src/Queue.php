@@ -804,7 +804,13 @@ class Queue
         }
 
         $this->last_heartbeat = $now;
-        @touch(sys_get_temp_dir().'/queue-alive');
+        try {
+            touch(sys_get_temp_dir().'/queue-alive');
+        } catch (\Throwable $e) {
+            // Heartbeat is diagnostics only and must never terminate the process
+            // (a framework error handler may turn the touch() warning into an exception).
+            // A stale heartbeat file makes the liveness probe fail instead.
+        }
     }
 
     /**
@@ -819,21 +825,26 @@ class Queue
         }
 
         $this->last_queue_check = $now;
-        $stat = @msg_stat_queue($this->queue);
 
-        if (!is_array($stat)) {
-            return;
-        }
+        try {
+            $stat = msg_stat_queue($this->queue);
 
-        $qnum = (int) ($stat['msg_qnum'] ?? 0);
-        $qbytes = (int) ($stat['msg_qbytes'] ?? 0);
+            if (!is_array($stat)) {
+                return;
+            }
 
-        if ($qnum > 10) {
-            $this->logger->warning('systemv message queue is filling up', [
-                'category' => get_class($this),
-                'messages' => $qnum,
-                'max_bytes' => $qbytes,
-            ]);
+            $qnum = (int) ($stat['msg_qnum'] ?? 0);
+            $qbytes = (int) ($stat['msg_qbytes'] ?? 0);
+
+            if ($qnum > 10) {
+                $this->logger->warning('systemv message queue is filling up', [
+                    'category' => get_class($this),
+                    'messages' => $qnum,
+                    'max_bytes' => $qbytes,
+                ]);
+            }
+        } catch (\Throwable $e) {
+            // diagnostics only, never terminate the queue because of it
         }
     }
 }

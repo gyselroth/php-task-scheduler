@@ -736,6 +736,12 @@ class WorkerManager
         }
 
         $this->last_heartbeat = $now;
-        @touch(sys_get_temp_dir().'/manager-alive');
+        try {
+            touch(sys_get_temp_dir().'/manager-alive');
+        } catch (\Throwable $e) {
+            // Heartbeat is diagnostics only and must never terminate the process
+            // (a framework error handler may turn the touch() warning into an exception).
+            // A stale heartbeat file makes the liveness probe fail instead.
+        }
     }
 }
