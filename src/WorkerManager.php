@@ -197,7 +197,7 @@ class WorkerManager
         }
 
         foreach ($this->forks as $process) {
-            if (!@posix_kill((int) $process, 0)) {
+            if (!$this->processExists((int) $process)) {
                 $this->logger->warning(
                     'worker with pid ['.$process.'] does not exist anymore, remove it',
                     ['category' => get_class($this)]
@@ -205,6 +205,15 @@ class WorkerManager
 
                 $this->removeFork((int) $process, $sig);
             }
+        }
+    }
+
+    protected function processExists(int $pid): bool
+    {
+        try {
+            return posix_kill($pid, 0);
+        } catch (\Throwable $e) {
+            return false;
         }
     }
 
@@ -794,15 +803,27 @@ class WorkerManager
 
         // Never send blocking (also called from a signal handler): these are informational
         // events for the queue process, if the event queue is full the event is dropped.
+        // The application error handler turns every php warning (also with @) into an
+        // ErrorException, msg_send() raises a warning if the queue is full (EAGAIN).
+        // That must never terminate the worker manager.
         $errno = 0;
-        $sent = @msg_send(
-            $this->events,
-            $type,
-            $message,
-            true,
-            false,
-            $errno
-        );
+
+        try {
+            $sent = msg_send(
+                $this->events,
+                $type,
+                $message,
+                true,
+                false,
+                $errno
+            );
+        } catch (\Throwable $e) {
+            $sent = false;
+
+            if (0 === $errno && false !== stripos($e->getMessage(), 'temporarily unavailable')) {
+                $errno = defined('MSG_EAGAIN') ? MSG_EAGAIN : 11;
+            }
+        }
 
         if (!$sent) {
             $this->logger->warning(
