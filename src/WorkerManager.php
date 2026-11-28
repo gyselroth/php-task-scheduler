@@ -57,6 +57,18 @@ class WorkerManager
     protected $queue;
 
     /**
+     * System V message queue for events to the queue process (worker spawn/kill).
+     */
+    protected $events;
+
+    /**
+     * Timestamp of the last worker reconciliation.
+     *
+     * @var int
+     */
+    protected $last_reconcile = 0;
+
+    /**
      * Timestamp of the last heartbeat file update.
      *
      * @var int
@@ -136,6 +148,18 @@ class WorkerManager
             throw new SpawnForkException('failed to create System V message queue');
         }
 
+        $eventsKey = ftok(__DIR__.DIRECTORY_SEPARATOR.'Queue.php', 'e');
+
+        if (-1 === $eventsKey) {
+            throw new SpawnForkException('failed to create System V event queue key');
+        }
+
+        $this->events = msg_get_queue($eventsKey);
+
+        if (false === $this->events) {
+            throw new SpawnForkException('failed to create System V event queue');
+        }
+
         $this->catchSignal();
         $this->spawnInitialWorkers();
         $this->main();
@@ -143,24 +167,49 @@ class WorkerManager
 
     public function exitWorker(int $sig, array $pid): self
     {
-        $childPid = isset($pid['pid']) ? (int) $pid['pid'] : 0;
-
-        if ($childPid <= 0) {
-            $this->logger->warning('received SIGCHLD without a valid child pid', [
-                'category' => get_class($this),
-                'signal' => $sig,
-            ]);
-
-            return $this;
-        }
-
         $this->logger->debug(
-            'worker ['.$childPid.'] exit with ['.$sig.']',
+            'received SIGCHLD ['.$sig.'], reap exited workers',
             ['category' => get_class($this)]
         );
 
-        pcntl_waitpid($childPid, $status, WNOHANG | WUNTRACED);
+        $this->reapWorkers($sig);
+        $this->spawnMinimumWorkers();
 
+        return $this;
+    }
+
+    /**
+     * Reap all exited workers and drop forks of processes which do not exist anymore.
+     *
+     * Signals of the same type are coalesced by the kernel, a single SIGCHLD may stand
+     * for several exited workers. Reaping only the pid of one signal leaves the others
+     * in $this->forks forever and the manager would believe max_children is reached.
+     */
+    protected function reapWorkers(int $sig): void
+    {
+        while (($childPid = pcntl_waitpid(-1, $status, WNOHANG)) > 0) {
+            $this->logger->debug(
+                'worker ['.$childPid.'] exited',
+                ['category' => get_class($this)]
+            );
+
+            $this->removeFork($childPid, $sig);
+        }
+
+        foreach ($this->forks as $process) {
+            if (!@posix_kill((int) $process, 0)) {
+                $this->logger->warning(
+                    'worker with pid ['.$process.'] does not exist anymore, remove it',
+                    ['category' => get_class($this)]
+                );
+
+                $this->removeFork((int) $process, $sig);
+            }
+        }
+    }
+
+    protected function removeFork(int $childPid, int $sig): void
+    {
         foreach ($this->forks as $id => $process) {
             if ((int) $process !== $childPid) {
                 continue;
@@ -169,17 +218,53 @@ class WorkerManager
             unset($this->forks[$id], $this->job_map[$id]);
 
             $this->sendMessage(self::TYPE_WORKER_KILL, [
-                '_id' => new ObjectId($id),
+                '_id' => new ObjectId((string) $id),
                 'pid' => $childPid,
                 'sig' => $sig,
             ]);
 
-            break;
+            return;
+        }
+    }
+
+    /**
+     * Periodic safety net in case a SIGCHLD got lost.
+     */
+    protected function reconcileForks(): void
+    {
+        $now = time();
+
+        if ($now - $this->last_reconcile < 5) {
+            return;
         }
 
-        $this->spawnMinimumWorkers();
+        $this->last_reconcile = $now;
 
-        return $this;
+        $blocked = $this->blockSigchld();
+
+        try {
+            $this->reapWorkers(SIGCHLD);
+            $this->spawnMinimumWorkers();
+        } finally {
+            $this->unblockSigchld($blocked);
+        }
+    }
+
+    /**
+     * Block SIGCHLD, returns true if it was not blocked before.
+     */
+    protected function blockSigchld(): bool
+    {
+        pcntl_sigprocmask(SIG_BLOCK, [SIGCHLD], $old);
+
+        return !is_array($old) || !in_array(SIGCHLD, $old, true);
+    }
+
+    protected function unblockSigchld(bool $blockedByUs): void
+    {
+        if ($blockedByUs) {
+            pcntl_sigprocmask(SIG_UNBLOCK, [SIGCHLD]);
+        }
     }
 
     public function count(): int
@@ -249,13 +334,23 @@ class WorkerManager
         );
 
         $id = new ObjectId();
+
+        // Block SIGCHLD until the fork is registered in $this->forks: a worker which exits
+        // immediately would otherwise be reaped before it is known and leave a stale entry.
+        $blocked = $this->blockSigchld();
         $pid = pcntl_fork();
 
         if (-1 === $pid) {
+            $this->unblockSigchld($blocked);
+
             throw new SpawnForkException('failed to spawn new worker');
         }
 
         if (0 === $pid) {
+            // The worker does not manage children, drop the manager's SIGCHLD handling.
+            pcntl_sigprocmask(SIG_UNBLOCK, [SIGCHLD]);
+            pcntl_signal(SIGCHLD, SIG_DFL);
+
             try {
                 $worker = $this->factory->buildWorker($id);
 
@@ -278,17 +373,13 @@ class WorkerManager
         }
 
         $this->forks[(string) $id] = $pid;
+        $this->unblockSigchld($blocked);
 
-        if (!$this->sendMessage(self::TYPE_WORKER_SPAWN, [
+        // Informational event only, a lost event must not affect the worker.
+        $this->sendMessage(self::TYPE_WORKER_SPAWN, [
             '_id' => $id,
             'pid' => $pid,
-        ])) {
-            unset($this->forks[(string) $id]);
-
-            @posix_kill($pid, SIGTERM);
-
-            throw new SpawnForkException('failed to notify queue about spawned worker ['.$id.']');
-        }
+        ]);
 
         $this->logger->debug(
             'spawned worker ['.$id.'] with pid ['.$pid.']',
@@ -307,6 +398,7 @@ class WorkerManager
     {
         while ($this->loop()) {
             $this->heartbeat();
+            $this->reconcileForks();
 
             if (count($this->onhold) > 0) {
                 usleep(200);
@@ -696,25 +788,29 @@ class WorkerManager
 
     protected function sendMessage(int $type, array $message): bool
     {
-        if (null === $this->queue) {
+        if (null === $this->events) {
             return false;
         }
 
+        // Never send blocking (also called from a signal handler): these are informational
+        // events for the queue process, if the event queue is full the event is dropped.
+        $errno = 0;
         $sent = @msg_send(
-            $this->queue,
+            $this->events,
             $type,
             $message,
             true,
-            true
+            false,
+            $errno
         );
 
         if (!$sent) {
-            $this->logger->error(
-                'failed to send worker-manager message',
+            $this->logger->warning(
+                'failed to send worker-manager event, event dropped',
                 [
                     'category' => get_class($this),
                     'type' => $type,
-                    'message' => $message,
+                    'errno' => $errno,
                 ]
             );
         }
