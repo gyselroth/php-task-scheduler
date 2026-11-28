@@ -43,6 +43,20 @@ class Queue
 
     protected $queue;
 
+    /**
+     * Timestamp of the last heartbeat file update.
+     *
+     * @var int
+     */
+    protected $last_heartbeat = 0;
+
+    /**
+     * Timestamp of the last systemv queue fill check.
+     *
+     * @var int
+     */
+    protected $last_queue_check = 0;
+
     protected $scheduler;
 
     protected $orphaned_timeout = 30;
@@ -275,6 +289,7 @@ class Queue
         ]);
 
         foreach ($cursorFetch as $job) {
+            $this->heartbeat();
             $this->fetchEvents();
             $this->handleJob((array) $job);
         }
@@ -285,8 +300,10 @@ class Queue
         $cursorWatch->rewind();
 
         while ($this->loop()) {
-            $cursorWatch->next();
+            $this->heartbeat();
 
+            // Nach rewind() steht der Iterator bereits auf dem ersten Event:
+            // erst verarbeiten, dann next() (sonst wird das erste Event übersprungen).
             if ($cursorWatch->valid()) {
                 $event = $cursorWatch->current();
 
@@ -295,6 +312,8 @@ class Queue
                     $this->handleJob((array) $event['fullDocument']);
                 }
             }
+
+            $cursorWatch->next();
 
             $now = time();
 
@@ -309,6 +328,7 @@ class Queue
             }
 
             $this->fetchEvents();
+            $this->checkQueueFill();
         }
     }
 
@@ -767,6 +787,53 @@ class Queue
                 SIGTERM,
                 ['pid' => $this->manager_pid]
             );
+        }
+    }
+
+    /**
+     * Touch the heartbeat file (used by the Kubernetes liveness probe).
+     *
+     * A queue process which is blocked (e.g. in msg_send) stops updating the file.
+     */
+    protected function heartbeat(): void
+    {
+        $now = time();
+
+        if ($now === $this->last_heartbeat) {
+            return;
+        }
+
+        $this->last_heartbeat = $now;
+        @touch(sys_get_temp_dir().'/queue-alive');
+    }
+
+    /**
+     * Log a warning if the systemv message queue fills up (deadlock early warning).
+     */
+    protected function checkQueueFill(): void
+    {
+        $now = time();
+
+        if ($now - $this->last_queue_check < 60) {
+            return;
+        }
+
+        $this->last_queue_check = $now;
+        $stat = @msg_stat_queue($this->queue);
+
+        if (!is_array($stat)) {
+            return;
+        }
+
+        $qnum = (int) ($stat['msg_qnum'] ?? 0);
+        $qbytes = (int) ($stat['msg_qbytes'] ?? 0);
+
+        if ($qnum > 10) {
+            $this->logger->warning('systemv message queue is filling up', [
+                'category' => get_class($this),
+                'messages' => $qnum,
+                'max_bytes' => $qbytes,
+            ]);
         }
     }
 }
