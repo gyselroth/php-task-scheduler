@@ -44,6 +44,13 @@ class Queue
     protected $queue;
 
     /**
+     * System V message queue for events from the worker manager to the queue
+     * (worker spawn/kill). Separated from the job queue so that both processes
+     * never consume each other's messages and can not block each other.
+     */
+    protected $events;
+
+    /**
      * Timestamp of the last heartbeat file update.
      *
      * @var int
@@ -125,6 +132,18 @@ class Queue
 
             if (false === $this->queue) {
                 throw new SpawnForkException('failed to create System V message queue');
+            }
+
+            $eventsKey = ftok(__FILE__, 'e');
+
+            if (-1 === $eventsKey) {
+                throw new SpawnForkException('failed to create System V event queue key');
+            }
+
+            $this->events = msg_get_queue($eventsKey);
+
+            if (false === $this->events) {
+                throw new SpawnForkException('failed to create System V event queue');
             }
 
             $this->catchSignal();
@@ -214,7 +233,7 @@ class Queue
     {
         while (true) {
             $received = msg_receive(
-                $this->queue,
+                $this->events,
                 0,
                 $type,
                 16384,
@@ -729,21 +748,38 @@ class Queue
             ['category' => get_class($this)]
         );
 
-        if (!@msg_send(
-            $this->queue,
-            WorkerManager::TYPE_JOB,
-            $job,
-            true,
-            true
-        )) {
-            $this->logger->error(
-                'failed to send job to worker manager',
-                [
-                    'category' => get_class($this),
-                    'job' => (string) $job['_id'],
-                ]
-            );
-        }
+        // Never send blocking: if the systemv queue is full (worker manager busy or stuck)
+        // a blocking msg_send would freeze the whole queue process without any log entry.
+        $errno = 0;
+        $deadline = microtime(true) + 10;
+
+        do {
+            if (@msg_send(
+                $this->queue,
+                WorkerManager::TYPE_JOB,
+                $job,
+                true,
+                false,
+                $errno
+            )) {
+                return $this;
+            }
+
+            if (MSG_EAGAIN !== $errno) {
+                break;
+            }
+
+            usleep(50000);
+        } while (microtime(true) < $deadline);
+
+        $this->logger->error(
+            'failed to send job to worker manager',
+            [
+                'category' => get_class($this),
+                'job' => (string) $job['_id'],
+                'errno' => $errno,
+            ]
+        );
 
         return $this;
     }
