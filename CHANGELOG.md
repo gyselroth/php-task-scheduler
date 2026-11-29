@@ -1,3 +1,10 @@
+## 4.1.2
+**Maintainer**: Sandro Aebischer <aebischer@gyselroth.com>\
+**Date**: Sun Nov 29 22:15:00 CET 2026
+
+### Bugfix
+* Various bugfixes and improvements
+
 ## 4.1.1
 **Maintainer**: Sandro Aebischer <aebischer@gyselroth.com>\
 **Date**: Wed Nov 04 17:15:00 CET 2026
