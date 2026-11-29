@@ -258,8 +258,30 @@ class Worker
             $this->queueJob((array) $job);
         }
 
+        // Safety net: the change stream is the only trigger to pick up jobs. A missed event
+        // (reconnect, dropped message, more than 300 waiting jobs at startup) would leave a job
+        // waiting forever, therefore look for stale jobs from time to time.
+        $nextPoll = time() + random_int(30, 40);
+
         while ($this->loop()) {
             $this->processLocalQueue();
+
+            if (time() >= $nextPoll) {
+                $nextPoll = time() + random_int(30, 40);
+
+                try {
+                    $this->pollStaleJobs($collection);
+                } catch (\Throwable $e) {
+                    $this->logger->error(
+                        'failed to poll stale jobs',
+                        [
+                            'category' => get_class($this),
+                            'pm' => $this->process,
+                            'exception' => $e,
+                        ]
+                    );
+                }
+            }
 
             try {
                 if ($cursorWatch->valid()) {
@@ -298,6 +320,63 @@ class Worker
 
                 usleep(100000);
             }
+        }
+    }
+
+    /**
+     * Look for jobs which should have been picked up already but were not.
+     *
+     * Only stale jobs are selected to keep the load low (many workers on many pods run this):
+     *  - waiting jobs which are waiting for more than 60 seconds
+     *  - postponed jobs which are overdue for more than 30 seconds and are not part of the local queue
+     * Jobs are handed over to queueJob() like change stream events, collectJob() claims them
+     * atomically so duplicates are harmless.
+     */
+    protected function pollStaleJobs($collection): void
+    {
+        $now = time();
+
+        $jobs = $collection->find(
+            [
+                'worker' => null,
+                'options.force_spawn' => ['$ne' => true],
+                '$or' => [
+                    [
+                        'status' => JobInterface::STATUS_WAITING,
+                        'created' => ['$lt' => new UTCDateTime(($now - 60) * 1000)],
+                    ],
+                    [
+                        'status' => JobInterface::STATUS_POSTPONED,
+                        'options.at' => ['$lte' => $now - 30],
+                    ],
+                ],
+            ],
+            [
+                'limit' => 50,
+                'sort' => ['created' => 1],
+                'typeMap' => Scheduler::TYPE_MAP,
+            ]
+        )->toArray();
+
+        foreach ($jobs as $job) {
+            $job = (array) $job;
+
+            if (
+                JobInterface::STATUS_POSTPONED === (int) ($job['status'] ?? -1)
+                && isset($this->queue[(string) $job['_id']])
+            ) {
+                continue;
+            }
+
+            $this->logger->info(
+                'poll found stale job ['.$job['_id'].'] with status ['.($job['status'] ?? '').']',
+                [
+                    'category' => get_class($this),
+                    'pm' => $this->process,
+                ]
+            );
+
+            $this->queueJob($job);
         }
     }
 
@@ -611,6 +690,26 @@ class Worker
             try {
                 $session->abortTransaction();
             } catch (\Throwable $ignored) {
+            }
+
+            // A write conflict is expected if several workers (on several pods) try to claim the
+            // same job at the same time. Only one wins, the others are not an error.
+            $expected = 112 === (int) $e->getCode()
+                || (
+                    method_exists($e, 'hasErrorLabel')
+                    && $e->hasErrorLabel('TransientTransactionError')
+                );
+
+            if ($expected) {
+                $this->logger->debug(
+                    'job ['.$job['_id'].'] was claimed by another worker (write conflict)',
+                    [
+                        'category' => get_class($this),
+                        'pm' => $this->process,
+                    ]
+                );
+
+                return false;
             }
 
             $this->logger->error(
