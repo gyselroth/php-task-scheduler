@@ -696,7 +696,7 @@ class Worker
             // same job at the same time. Only one wins, the others are not an error.
             $expected = 112 === (int) $e->getCode()
                 || (
-                    method_exists($e, 'hasErrorLabel')
+                    $e instanceof \MongoDB\Driver\Exception\RuntimeException
                     && $e->hasErrorLabel('TransientTransactionError')
                 );
 

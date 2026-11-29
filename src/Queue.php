@@ -67,6 +67,14 @@ class Queue
     protected $shutdown_timeout = 30;
 
     /**
+     * Maximum time in seconds a job is retried to be sent to the worker manager if the
+     * systemv message queue is full.
+     *
+     * @var float
+     */
+    protected $job_send_timeout = 10;
+
+    /**
      * Timestamp of the last heartbeat file update.
      *
      * @var int
@@ -807,7 +815,7 @@ class Queue
         // Never send blocking: if the systemv queue is full (worker manager busy or stuck)
         // a blocking msg_send would freeze the whole queue process without any log entry.
         $errno = 0;
-        $deadline = microtime(true) + 10;
+        $deadline = microtime(true) + $this->job_send_timeout;
 
         do {
             // The application error handler turns every php warning (also with @) into an
