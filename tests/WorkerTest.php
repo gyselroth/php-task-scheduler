@@ -16,6 +16,7 @@ use Helmich\MongoMock\MockDatabase;
 use Helmich\MongoMock\MockSession;
 use MongoDB\BSON\ObjectId;
 use MongoDB\BSON\UTCDateTime;
+use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
@@ -554,15 +555,16 @@ class WorkerTest extends TestCase
         $this->assertSame(JobInterface::STATUS_WAITING, $job->getStatus());
         $this->worker->processAll();
         $new_job = iterator_to_array($this->scheduler->getJobs())[0];
-        $this->assertNotSame($job->getId(), $new_job->getId());
+        // ObjectId instances are always different objects, compare the values
+        $this->assertNotSame((string) $job->getId(), (string) $new_job->getId());
         $this->called = 0;
         $this->worker->processAll();
         $retry_job = iterator_to_array($this->scheduler->getJobs())[0];
-        $this->assertNotSame($job->getId(), $new_job->getId());
+        $this->assertNotSame((string) $new_job->getId(), (string) $retry_job->getId());
         $this->called = 0;
         $this->worker->processAll();
-        $retry_job = iterator_to_array($this->scheduler->getJobs())[0];
-        $this->assertNotSame($job->getId(), $new_job->getId());
+        $last_job = iterator_to_array($this->scheduler->getJobs())[0];
+        $this->assertNotSame((string) $retry_job->getId(), (string) $last_job->getId());
     }
 
     public function testProcessErrorJobRetryLowInterval()
@@ -658,15 +660,16 @@ class WorkerTest extends TestCase
         $this->assertSame(JobInterface::STATUS_WAITING, $job->getStatus());
         $this->worker->processAll();
         $new_job = iterator_to_array($this->scheduler->getJobs())[0];
-        $this->assertNotSame($job->getId(), $new_job->getId());
+        // ObjectId instances are always different objects, compare the values
+        $this->assertNotSame((string) $job->getId(), (string) $new_job->getId());
         $this->called = 0;
         $this->worker->processAll();
         $retry_job = iterator_to_array($this->scheduler->getJobs())[0];
-        $this->assertNotSame($job->getId(), $new_job->getId());
+        $this->assertNotSame((string) $new_job->getId(), (string) $retry_job->getId());
         $this->called = 0;
         $this->worker->processAll();
-        $retry_job = iterator_to_array($this->scheduler->getJobs())[0];
-        $this->assertNotSame($job->getId(), $new_job->getId());
+        $last_job = iterator_to_array($this->scheduler->getJobs())[0];
+        $this->assertNotSame((string) $retry_job->getId(), (string) $last_job->getId());
     }
 
     public function testCollectJob()
@@ -724,6 +727,187 @@ class WorkerTest extends TestCase
 
         $this->assertInstanceOf(ObjectId::class, $new);
         $this->assertNotSame($job->getId(), $new);
+    }
+
+    public function testPollStaleJobsProcessesWaitingJobWhichWasNotPickedUp()
+    {
+        $job = $this->scheduler->addJob(SuccessJobMock::class, ['foo' => 'stale']);
+        $this->makeJobOld($job->getId());
+
+        self::getMethod('pollStaleJobs')->invokeArgs($this->worker, [$this->jobCollection()]);
+
+        $this->assertSame(JobInterface::STATUS_DONE, $this->scheduler->getJob($job->getId())->getStatus());
+    }
+
+    public function testPollStaleJobsIgnoresFreshWaitingJob()
+    {
+        $job = $this->scheduler->addJob(SuccessJobMock::class, ['foo' => 'fresh']);
+
+        self::getMethod('pollStaleJobs')->invokeArgs($this->worker, [$this->jobCollection()]);
+
+        $this->assertSame(JobInterface::STATUS_WAITING, $this->scheduler->getJob($job->getId())->getStatus());
+    }
+
+    public function testPollStaleJobsIgnoresForceSpawnJob()
+    {
+        $job = $this->scheduler->addJob(SuccessJobMock::class, ['foo' => 'spawn'], [
+            Scheduler::OPTION_FORCE_SPAWN => true,
+        ]);
+        $this->makeJobOld($job->getId());
+
+        self::getMethod('pollStaleJobs')->invokeArgs($this->worker, [$this->jobCollection()]);
+
+        $this->assertSame(JobInterface::STATUS_WAITING, $this->scheduler->getJob($job->getId())->getStatus());
+    }
+
+    public function testPollStaleJobsIgnoresJobAssignedToAWorker()
+    {
+        $job = $this->scheduler->addJob(SuccessJobMock::class, ['foo' => 'assigned']);
+        $this->makeJobOld($job->getId());
+        $this->jobCollection()->updateOne(['_id' => $job->getId()], ['$set' => ['worker' => new ObjectId()]]);
+
+        self::getMethod('pollStaleJobs')->invokeArgs($this->worker, [$this->jobCollection()]);
+
+        $this->assertSame(JobInterface::STATUS_WAITING, $this->scheduler->getJob($job->getId())->getStatus());
+    }
+
+    public function testPollStaleJobsQueuesOverduePostponedJobLocally()
+    {
+        $job = $this->scheduler->addJob(SuccessJobMock::class, ['foo' => 'postponed']);
+        $this->jobCollection()->updateOne(['_id' => $job->getId()], ['$set' => [
+            'status' => JobInterface::STATUS_POSTPONED,
+            'options.at' => time() - 100,
+        ]]);
+
+        self::getMethod('pollStaleJobs')->invokeArgs($this->worker, [$this->jobCollection()]);
+
+        $this->assertArrayHasKey((string) $job->getId(), self::getProperty('queue')->getValue($this->worker));
+    }
+
+    public function testPollStaleJobsIgnoresPostponedJobWhichIsNotOverdue()
+    {
+        $job = $this->scheduler->addJob(SuccessJobMock::class, ['foo' => 'postponed']);
+        $this->jobCollection()->updateOne(['_id' => $job->getId()], ['$set' => [
+            'status' => JobInterface::STATUS_POSTPONED,
+            'options.at' => time() + 100,
+        ]]);
+
+        self::getMethod('pollStaleJobs')->invokeArgs($this->worker, [$this->jobCollection()]);
+
+        $this->assertArrayNotHasKey((string) $job->getId(), self::getProperty('queue')->getValue($this->worker));
+    }
+
+    /**
+     * Several workers (on several pods) try to claim the same job, losing a race is expected
+     * and must not be logged as error.
+     */
+    public function testCollectJobWriteConflictIsNotAnError()
+    {
+        $debug = [];
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->never())->method('error');
+        $logger->method('debug')->willReturnCallback(function ($message) use (&$debug) {
+            $debug[] = $message;
+        });
+
+        $worker = $this->buildWorkerFailingOnCommit(
+            new \MongoDB\Driver\Exception\RuntimeException('WriteConflict', 112),
+            $logger
+        );
+
+        $job = $this->scheduler->addJob('test', ['foo' => 'bar'])->toArray();
+        $result = self::getMethod('collectJob')->invokeArgs($worker, [$job, JobInterface::STATUS_PROCESSING, JobInterface::STATUS_WAITING]);
+
+        $this->assertFalse($result);
+        $this->assertNotEmpty(array_filter($debug, function ($message) {
+            return false !== strpos($message, 'write conflict');
+        }));
+    }
+
+    public function testCollectJobOtherErrorsAreStillLoggedAsError()
+    {
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->once())
+            ->method('error')
+            ->with($this->stringContains('failed to collect job'), $this->anything());
+
+        $worker = $this->buildWorkerFailingOnCommit(new \RuntimeException('something else', 1), $logger);
+
+        $job = $this->scheduler->addJob('test', ['foo' => 'bar'])->toArray();
+        $result = self::getMethod('collectJob')->invokeArgs($worker, [$job, JobInterface::STATUS_PROCESSING, JobInterface::STATUS_WAITING]);
+
+        $this->assertFalse($result);
+    }
+
+    protected function jobCollection()
+    {
+        return $this->mongodb->{$this->scheduler->getJobQueue()};
+    }
+
+    protected function makeJobOld($id): void
+    {
+        $this->jobCollection()->updateOne(
+            ['_id' => $id],
+            ['$set' => ['created' => new UTCDateTime((time() - 120) * 1000)]]
+        );
+    }
+
+    /**
+     * Worker with a session whose commit throws the given exception.
+     *
+     * @return MockObject&Worker
+     */
+    protected function buildWorkerFailingOnCommit(\Throwable $exception, LoggerInterface $logger)
+    {
+        $worker = $this->getMockBuilder(Worker::class)
+            ->setConstructorArgs([new ObjectId(), $this->scheduler, $this->mongodb, $logger])
+            ->onlyMethods(['loop', 'exit'])
+            ->getMock();
+
+        $session = new class($exception) {
+            private $exception;
+
+            public function __construct(\Throwable $exception)
+            {
+                $this->exception = $exception;
+            }
+
+            public function startTransaction($options = [])
+            {
+            }
+
+            public function commitTransaction()
+            {
+                throw $this->exception;
+            }
+
+            public function abortTransaction()
+            {
+            }
+        };
+
+        $handler = new class($session) {
+            private $session;
+
+            public function __construct($session)
+            {
+                $this->session = $session;
+            }
+
+            public function getSession()
+            {
+                return $this->session;
+            }
+
+            public function getOptions(): array
+            {
+                return [];
+            }
+        };
+
+        self::getProperty('sessionHandler')->setValue($worker, $handler);
+
+        return $worker;
     }
 
     protected function getWorker()

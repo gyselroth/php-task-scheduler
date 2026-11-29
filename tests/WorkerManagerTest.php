@@ -48,6 +48,7 @@ class WorkerManagerTest extends TestCase
         }));
 
         msg_remove_queue(msg_get_queue(ftok(__DIR__.'/../src/Queue.php', 't')));
+        msg_remove_queue(msg_get_queue(ftok(__DIR__.'/../src/Queue.php', 'e')));
         $called = &$this->called;
         $this->manager = $this->getMockBuilder(WorkerManager::class)
             ->setConstructorArgs([$this->mongodb, $factory, $this->createMock(LoggerInterface::class), $this->scheduler])
@@ -347,6 +348,215 @@ class WorkerManagerTest extends TestCase
         $this->manager->setOptions([
             'bar' => 'foo',
         ]);
+    }
+
+    /**
+     * Several workers can exit while only one SIGCHLD is delivered (the kernel coalesces
+     * signals of the same type): all of them must be reaped and removed by a single call.
+     */
+    public function testExitWorkerReapsAllExitedWorkers()
+    {
+        $this->manager->setOptions([
+            WorkerManager::OPTION_MIN_CHILDREN => 2,
+            WorkerManager::OPTION_MAX_CHILDREN => 4,
+        ]);
+
+        $this->manager->process();
+        $pids = array_values(self::getMethod('getForks')->invokeArgs($this->manager, []));
+        $this->assertCount(2, $pids);
+
+        // process() registered an async SIGCHLD handler which would reap (and respawn) the
+        // workers on its own: do not respawn and hold back the signal to get exactly one call.
+        self::getProperty('min_children')->setValue($this->manager, 0);
+        pcntl_sigprocmask(SIG_BLOCK, [SIGCHLD]);
+
+        try {
+            foreach ($pids as $pid) {
+                posix_kill($pid, SIGKILL);
+            }
+
+            usleep(300000);
+
+            // both workers are dead but still registered
+            $this->assertSame(2, $this->manager->count());
+
+            // a single SIGCHLD for two exited workers
+            $this->manager->exitWorker(SIGCHLD, ['pid' => $pids[0]]);
+
+            $this->assertSame(0, $this->manager->count());
+        } finally {
+            pcntl_sigprocmask(SIG_UNBLOCK, [SIGCHLD]);
+            pcntl_signal_dispatch();
+        }
+
+        foreach ($pids as $pid) {
+            $this->assertFalse(posix_getpgid($pid));
+        }
+    }
+
+    public function testReapWorkersRemovesForksOfNonExistingProcesses()
+    {
+        $forks = self::getProperty('forks');
+        $forks->setValue($this->manager, [(string) new ObjectId() => 99999999]);
+        $this->assertSame(1, $this->manager->count());
+
+        self::getMethod('reapWorkers')->invokeArgs($this->manager, [SIGCHLD]);
+
+        $this->assertSame(0, $this->manager->count());
+    }
+
+    public function testReapWorkersKeepsRunningWorkers()
+    {
+        $this->manager->setOptions([
+            WorkerManager::OPTION_MIN_CHILDREN => 2,
+            WorkerManager::OPTION_MAX_CHILDREN => 4,
+        ]);
+
+        $this->manager->process();
+        self::getMethod('reapWorkers')->invokeArgs($this->manager, [SIGCHLD]);
+
+        $this->assertSame(2, $this->manager->count());
+        $this->manager->cleanup(SIGKILL);
+    }
+
+    /**
+     * The informational events to the queue process must never block or throw if the queue is
+     * full (the application error handler turns the warning of msg_send() into an exception).
+     */
+    public function testSendMessageDropsEventIfQueueIsFull()
+    {
+        $this->manager->setOptions([
+            WorkerManager::OPTION_MIN_CHILDREN => 0,
+            WorkerManager::OPTION_MAX_CHILDREN => 2,
+        ]);
+
+        $this->called = 0;
+        $this->manager->process();
+
+        $events = msg_get_queue(ftok(__DIR__.'/../src/Queue.php', 'e'));
+        $count = 0;
+
+        foreach ([900, 200, 50, 0] as $size) {
+            while (true) {
+                try {
+                    if (!msg_send($events, 99, ['x' => str_repeat('x', $size)], true, false, $errno)) {
+                        break;
+                    }
+                } catch (\Throwable $e) {
+                    break;
+                }
+
+                ++$count;
+            }
+        }
+
+        $this->assertGreaterThan(0, $count);
+
+        $start = microtime(true);
+        $method = self::getMethod('sendMessage');
+        $result = $method->invokeArgs($this->manager, [WorkerManager::TYPE_WORKER_SPAWN, [
+            '_id' => new ObjectId(),
+            'pid' => 1,
+        ]]);
+
+        $this->assertFalse($result);
+        $this->assertLessThan(5, microtime(true) - $start);
+    }
+
+    public function testSendMessageUsesEventQueueNotJobQueue()
+    {
+        $this->manager->setOptions([
+            WorkerManager::OPTION_MIN_CHILDREN => 0,
+        ]);
+
+        $this->called = 0;
+        $this->manager->process();
+
+        $method = self::getMethod('sendMessage');
+        $this->assertTrue($method->invokeArgs($this->manager, [WorkerManager::TYPE_WORKER_SPAWN, [
+            '_id' => new ObjectId(),
+            'pid' => 1,
+        ]]));
+
+        $jobs = msg_get_queue(ftok(__DIR__.'/../src/Queue.php', 't'));
+        $events = msg_get_queue(ftok(__DIR__.'/../src/Queue.php', 'e'));
+        $this->assertSame(0, msg_stat_queue($jobs)['msg_qnum']);
+        $this->assertSame(1, msg_stat_queue($events)['msg_qnum']);
+    }
+
+    public function testCleanupWaitsForWorkersAndStopsSpawning()
+    {
+        $this->manager->setOptions([
+            WorkerManager::OPTION_MIN_CHILDREN => 2,
+            WorkerManager::OPTION_MAX_CHILDREN => 4,
+        ]);
+
+        $this->manager->process();
+        $forks = self::getMethod('getForks')->invokeArgs($this->manager, []);
+        $this->assertCount(2, $forks);
+
+        $this->manager->cleanup(SIGKILL);
+
+        // all workers are gone (and reaped) when cleanup() returns
+        $this->assertSame(0, $this->manager->count());
+
+        foreach ($forks as $pid) {
+            $this->assertFalse(posix_getpgid($pid));
+        }
+
+        // no new workers while shutting down
+        self::getMethod('spawnMinimumWorkers')->invokeArgs($this->manager, []);
+        $this->assertSame(0, $this->manager->count());
+    }
+
+    public function testCleanupKillsWorkersWhichDoNotTerminateInTime()
+    {
+        $this->manager->setOptions([
+            WorkerManager::OPTION_MIN_CHILDREN => 2,
+            WorkerManager::OPTION_MAX_CHILDREN => 4,
+        ]);
+
+        $this->manager->process();
+        $forks = self::getMethod('getForks')->invokeArgs($this->manager, []);
+        $this->assertCount(2, $forks);
+
+        self::getProperty('shutdown_timeout')->setValue($this->manager, 1);
+
+        // stopped workers never terminate on their own
+        $start = microtime(true);
+        $this->manager->cleanup(SIGSTOP);
+        $this->assertGreaterThanOrEqual(1.0, microtime(true) - $start);
+
+        // the remaining workers were killed after the timeout
+        foreach ($forks as $pid) {
+            pcntl_waitpid($pid, $status);
+            $this->assertFalse(posix_getpgid($pid));
+        }
+    }
+
+    public function testHeartbeatTouchesFile()
+    {
+        $file = sys_get_temp_dir().'/manager-alive';
+        @unlink($file);
+
+        self::getMethod('heartbeat')->invokeArgs($this->manager, []);
+
+        $this->assertFileExists($file);
+        $this->assertLessThanOrEqual(2, time() - filemtime($file));
+    }
+
+    public function testHeartbeatNeverThrows()
+    {
+        $file = sys_get_temp_dir().'/manager-alive';
+        @unlink($file);
+        mkdir($file);
+
+        try {
+            self::getMethod('heartbeat')->invokeArgs($this->manager, []);
+            $this->addToAssertionCount(1);
+        } finally {
+            @rmdir($file);
+        }
     }
 
     protected static function getProperty($name): ReflectionProperty
