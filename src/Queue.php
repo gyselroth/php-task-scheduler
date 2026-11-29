@@ -51,6 +51,14 @@ class Queue
     protected $events;
 
     /**
+     * Exit code of the queue process. 0 for a regular shutdown (signal), 1 if the queue
+     * terminates because of an error, so that the failure is visible in Kubernetes.
+     *
+     * @var int
+     */
+    protected $exit_code = 0;
+
+    /**
      * Timestamp of the last heartbeat file update.
      *
      * @var int
@@ -158,6 +166,7 @@ class Queue
                 ]
             );
 
+            $this->exit_code = 1;
             $this->cleanup(SIGTERM);
         }
     }
@@ -179,7 +188,22 @@ class Queue
 
         $this->manager_pid = null;
 
+        // The worker manager is gone, the queue can not work without it.
+        $this->logger->warning(
+            'worker manager ['.$managerPid.'] exited, terminate queue with exit code 1',
+            ['category' => get_class($this)]
+        );
+
+        $this->exit_code = 1;
         $this->cleanup(SIGTERM);
+    }
+
+    /**
+     * Exit with the exit code of the queue (overrides InjectTrait::exit(), still mockable).
+     */
+    protected function exit(): bool
+    {
+        exit($this->exit_code);
     }
 
     public function cleanup(int $sig): void
