@@ -69,6 +69,23 @@ class WorkerManager
     protected $last_reconcile = 0;
 
     /**
+     * Seconds to wait for the workers to terminate on shutdown (SIGTERM/SIGINT).
+     *
+     * Workers reschedule their current job on SIGTERM, this takes a few seconds. Must be
+     * smaller than the queue's wait time and terminationGracePeriodSeconds of the pod.
+     *
+     * @var int
+     */
+    protected $shutdown_timeout = 25;
+
+    /**
+     * True as soon as the shutdown started, no new workers are spawned anymore.
+     *
+     * @var bool
+     */
+    protected $shutting_down = false;
+
+    /**
      * Timestamp of the last heartbeat file update.
      *
      * @var int
@@ -299,7 +316,57 @@ class WorkerManager
             }
         }
 
+        $this->waitForWorkers();
+
         $this->exit();
+    }
+
+    /**
+     * Wait until all workers are gone, otherwise they are killed together with the pid 1 of the
+     * container before they were able to reschedule their current job.
+     */
+    protected function waitForWorkers(): void
+    {
+        $this->shutting_down = true;
+        $deadline = microtime(true) + $this->shutdown_timeout;
+        $remaining = count($this->forks);
+
+        if ($remaining > 0) {
+            $this->logger->info(
+                'waiting for ['.$remaining.'] workers to terminate',
+                ['category' => get_class($this)]
+            );
+        }
+
+        while (microtime(true) < $deadline) {
+            $childPid = pcntl_waitpid(-1, $status, WNOHANG);
+
+            if (-1 === $childPid) {
+                // no children left
+                return;
+            }
+
+            if ($childPid > 0) {
+                foreach ($this->forks as $id => $process) {
+                    if ((int) $process === $childPid) {
+                        unset($this->forks[$id], $this->job_map[$id]);
+                    }
+                }
+
+                continue;
+            }
+
+            usleep(50000);
+        }
+
+        $this->logger->warning(
+            'workers did not terminate within ['.$this->shutdown_timeout.'] seconds, kill remaining workers',
+            ['category' => get_class($this)]
+        );
+
+        foreach ($this->forks as $process) {
+            @posix_kill((int) $process, SIGKILL);
+        }
     }
 
     protected function spawnInitialWorkers(): void
@@ -321,7 +388,7 @@ class WorkerManager
 
     protected function spawnMinimumWorkers(): void
     {
-        if (self::PM_ONDEMAND === $this->pm) {
+        if (self::PM_ONDEMAND === $this->pm || $this->shutting_down) {
             return;
         }
 

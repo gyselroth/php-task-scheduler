@@ -59,6 +59,14 @@ class Queue
     protected $exit_code = 0;
 
     /**
+     * Seconds to wait for the worker manager (and its workers) to terminate on shutdown.
+     * Must be greater than the manager's wait time and smaller than terminationGracePeriodSeconds.
+     *
+     * @var int
+     */
+    protected $shutdown_timeout = 30;
+
+    /**
      * Timestamp of the last heartbeat file update.
      *
      * @var int
@@ -217,7 +225,31 @@ class Queue
                 ['category' => get_class($this)]
             );
 
+            // Reap the manager ourselves (the SIGCHLD handler would terminate the queue early).
+            pcntl_sigprocmask(SIG_BLOCK, [SIGCHLD]);
+
             @posix_kill($managerPid, $sig);
+
+            // This queue is pid 1 of the container: if it exits before the worker manager and
+            // its workers are done, the kernel kills them and running jobs are not rescheduled.
+            $deadline = microtime(true) + $this->shutdown_timeout;
+
+            while (microtime(true) < $deadline) {
+                $result = pcntl_waitpid($managerPid, $status, WNOHANG);
+
+                if ($result === $managerPid || -1 === $result) {
+                    break;
+                }
+
+                usleep(50000);
+            }
+
+            if (microtime(true) >= $deadline) {
+                $this->logger->warning(
+                    'worker manager did not terminate within ['.$this->shutdown_timeout.'] seconds',
+                    ['category' => get_class($this)]
+                );
+            }
         }
 
         $this->exit();
