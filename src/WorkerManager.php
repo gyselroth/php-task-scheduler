@@ -225,6 +225,32 @@ class WorkerManager
         }
     }
 
+    /**
+     * End a forked child process without the regular PHP shutdown.
+     *
+     * A process which was forked from a process with an initialized V8 platform (v8js) hangs
+     * forever while PHP and its extensions shut down, the platform's worker threads do not exist
+     * in the child. SIGKILL skips the shutdown, there is nothing to clean up in a child: the
+     * kernel closes all file descriptors and the parent is notified by SIGCHLD.
+     */
+    protected function terminateProcess(int $code): void
+    {
+        try {
+            foreach (['STDOUT', 'STDERR'] as $name) {
+                if (defined($name) && is_resource(constant($name))) {
+                    fflush(constant($name));
+                }
+            }
+        } catch (\Throwable $e) {
+            // best effort
+        }
+
+        posix_kill(getmypid(), SIGKILL);
+
+        // not reached, unless the signal could not be sent
+        exit($code);
+    }
+
     protected function processExists(int $pid): bool
     {
         try {
@@ -442,10 +468,10 @@ class WorkerManager
                     'exception' => $e,
                 ]);
 
-                exit(1);
+                $this->terminateProcess(1);
             }
 
-            exit(0);
+            $this->terminateProcess(0);
         }
 
         $this->forks[(string) $id] = $pid;
@@ -659,7 +685,7 @@ class WorkerManager
                 ]);
             }
 
-            exit(0);
+            $this->terminateProcess(0);
         }
 
         $this->unblockSigchld($blocked);

@@ -557,24 +557,8 @@ class WorkerManagerTest extends TestCase
             }
         };
 
-        $container = new class($notified) implements \Psr\Container\ContainerInterface {
-            private $instance;
-
-            public function __construct($instance)
-            {
-                $this->instance = $instance;
-            }
-
-            public function get($id)
-            {
-                return $this->instance;
-            }
-
-            public function has($id)
-            {
-                return true;
-            }
-        };
+        $container = $this->createMock(\Psr\Container\ContainerInterface::class);
+        $container->method('get')->willReturn($notified);
 
         $job = $this->scheduler->addJob('test', ['foo' => 'bar']);
         self::getProperty('container')->setValue($this->manager, $container);
@@ -637,6 +621,36 @@ class WorkerManagerTest extends TestCase
         $this->assertSame('x', file_get_contents($file));
         pcntl_waitpid(-1, $status, WNOHANG);
         @unlink($file);
+    }
+
+    /**
+     * A worker process must end without the regular PHP shutdown (a child of a process with an
+     * initialized V8 platform would hang there forever).
+     */
+    public function testWorkerProcessEndsWithoutPhpShutdown()
+    {
+        $this->manager->setOptions([
+            WorkerManager::OPTION_MIN_CHILDREN => 1,
+            WorkerManager::OPTION_MAX_CHILDREN => 1,
+        ]);
+
+        // the signal handler of process() must not reap the worker before this test does
+        pcntl_sigprocmask(SIG_BLOCK, [SIGCHLD]);
+
+        try {
+            $this->manager->process();
+            $pids = array_values(self::getMethod('getForks')->invokeArgs($this->manager, []));
+            $this->assertCount(1, $pids);
+
+            // the mocked worker returns after about two seconds, then the process ends
+            pcntl_waitpid($pids[0], $status);
+
+            $this->assertTrue(pcntl_wifsignaled($status));
+            $this->assertSame(SIGKILL, pcntl_wtermsig($status));
+        } finally {
+            pcntl_sigprocmask(SIG_UNBLOCK, [SIGCHLD]);
+            pcntl_signal_dispatch();
+        }
     }
 
     public function testHeartbeatTouchesFile()
