@@ -620,6 +620,63 @@ class WorkerManager
             return;
         }
 
+        $this->sent_notifications[] = $jobId;
+
+        // Resolving the job class from the container initializes its dependencies (for example the
+        // V8 platform including its worker threads). That must never happen in this process: all
+        // workers are forked from it and a fork of a process with an initialized V8 platform hangs
+        // forever (the worker threads do not exist in the child), the worker never processes a job
+        // and occupies its slot. Therefore the notification is sent from a short-lived child.
+        $blocked = $this->blockSigchld();
+        $pid = pcntl_fork();
+
+        if (-1 === $pid) {
+            $this->unblockSigchld($blocked);
+            $this->sent_notifications = array_diff($this->sent_notifications, [$jobId]);
+
+            $this->logger->error('failed to fork process to send cancellation notification', [
+                'category' => get_class($this),
+                'job' => $jobId,
+            ]);
+
+            return;
+        }
+
+        if (0 === $pid) {
+            // this process is no worker manager, drop its signal handling
+            pcntl_sigprocmask(SIG_UNBLOCK, [SIGCHLD]);
+            pcntl_signal(SIGCHLD, SIG_DFL);
+            pcntl_signal(SIGTERM, SIG_DFL);
+            pcntl_signal(SIGINT, SIG_DFL);
+
+            try {
+                $this->notifyCancellation($event);
+            } catch (\Throwable $e) {
+                $this->logger->error('job cancellation notification failed', [
+                    'category' => get_class($this),
+                    'job' => $jobId,
+                    'exception' => $e,
+                ]);
+            }
+
+            exit(0);
+        }
+
+        $this->unblockSigchld($blocked);
+    }
+
+    /**
+     * Send the cancellation notification, only call this in a separate process
+     * (see sendCancellationNotification()).
+     */
+    protected function notifyCancellation(array $event): void
+    {
+        if (null === $this->container) {
+            return;
+        }
+
+        $jobId = (string) $event['_id'];
+
         try {
             $instance = $this->container->get($event['class']);
         } catch (\Throwable $e) {
@@ -654,8 +711,6 @@ class WorkerManager
                 ['_id' => $event['_id']],
                 ['$set' => ['notification_sent' => true]]
             );
-
-            $this->sent_notifications[] = $jobId;
         } catch (\Throwable $e) {
             $this->logger->error('job cancellation notification failed', [
                 'category' => get_class($this),
