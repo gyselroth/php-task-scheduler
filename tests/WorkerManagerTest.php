@@ -534,6 +534,111 @@ class WorkerManagerTest extends TestCase
         }
     }
 
+    /**
+     * Resolving the job class initializes e.g. the V8 platform (threads). A process with such
+     * threads must not fork workers (they hang), so the manager has to do it in a child process.
+     */
+    public function testCancellationNotificationRunsInSeparateProcess()
+    {
+        $file = sys_get_temp_dir().'/taskscheduler-notification-'.getmypid();
+        @unlink($file);
+
+        $notified = new class($file) {
+            private $file;
+
+            public function __construct($file)
+            {
+                $this->file = $file;
+            }
+
+            public function notification($status, $job)
+            {
+                file_put_contents($this->file, (string) getmypid());
+            }
+        };
+
+        $container = new class($notified) implements \Psr\Container\ContainerInterface {
+            private $instance;
+
+            public function __construct($instance)
+            {
+                $this->instance = $instance;
+            }
+
+            public function get($id)
+            {
+                return $this->instance;
+            }
+
+            public function has($id)
+            {
+                return true;
+            }
+        };
+
+        $job = $this->scheduler->addJob('test', ['foo' => 'bar']);
+        self::getProperty('container')->setValue($this->manager, $container);
+
+        self::getMethod('sendCancellationNotification')->invokeArgs($this->manager, [[
+            '_id' => $job->getId(),
+            'class' => 'test',
+            'status' => JobInterface::STATUS_CANCELED,
+        ]]);
+
+        // the notification is sent asynchronously
+        for ($i = 0; $i < 50 && !file_exists($file); ++$i) {
+            usleep(100000);
+        }
+
+        $this->assertFileExists($file);
+        $this->assertNotSame((string) getmypid(), file_get_contents($file));
+        $this->assertContains((string) $job->getId(), self::getProperty('sent_notifications')->getValue($this->manager));
+
+        // reap the child
+        pcntl_waitpid(-1, $status, WNOHANG);
+        @unlink($file);
+    }
+
+    public function testCancellationNotificationIsOnlySentOnce()
+    {
+        $file = sys_get_temp_dir().'/taskscheduler-notification-once-'.getmypid();
+        @unlink($file);
+
+        $notified = new class($file) {
+            private $file;
+
+            public function __construct($file)
+            {
+                $this->file = $file;
+            }
+
+            public function notification($status, $job)
+            {
+                file_put_contents($this->file, 'x', FILE_APPEND);
+            }
+        };
+
+        $container = $this->createMock(\Psr\Container\ContainerInterface::class);
+        $container->method('get')->willReturn($notified);
+
+        $job = $this->scheduler->addJob('test', ['foo' => 'bar']);
+        self::getProperty('container')->setValue($this->manager, $container);
+        $event = ['_id' => $job->getId(), 'class' => 'test', 'status' => JobInterface::STATUS_CANCELED];
+
+        $method = self::getMethod('sendCancellationNotification');
+        $method->invokeArgs($this->manager, [$event]);
+        $method->invokeArgs($this->manager, [$event]);
+
+        for ($i = 0; $i < 50 && !file_exists($file); ++$i) {
+            usleep(100000);
+        }
+
+        usleep(300000);
+        $this->assertSame('x', file_get_contents($file));
+        pcntl_waitpid(-1, $status, WNOHANG);
+        @unlink($file);
+    }
+
     public function testHeartbeatTouchesFile()
     {
         $file = sys_get_temp_dir().'/manager-alive';
