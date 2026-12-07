@@ -1,3 +1,31 @@
+## 4.1.3
+**Maintainer**: Sandro Aebischer <aebischer@gyselroth.com>\
+**Date**: Thu Dec 03 00:20:00 CET 2026
+
+### Bugfix
+* Various bugfixes and improvements
+
+## 4.1.2
+**Maintainer**: Sandro Aebischer <aebischer@gyselroth.com>\
+**Date**: Sun Nov 29 22:15:00 CET 2026
+
+### Bugfix
+* Various bugfixes and improvements
+
+## 4.1.1
+**Maintainer**: Sandro Aebischer <aebischer@gyselroth.com>\
+**Date**: Wed Nov 04 17:15:00 CET 2026
+
+### Bugfix
+* Plan retry job when orphaned job found
+
+## 4.1.0
+**Maintainer**: Sandro Aebischer <aebischer@gyselroth.com>\
+**Date**: Wed Nov 04 11:00:00 CET 2026
+
+### Bugfix
+* General bug fixing and refactoring 
+
 ## 4.0.17
 **Maintainer**: Sandro Aebischer <aebischer@gyselroth.com>\
 **Date**: Fri Sep 20 11:30:00 CET 2024
@@ -53,7 +81,7 @@
 **Date**: Tue Nov 22 12:45:00 CET 2022
 
 ### Change
-* Set parent job state to failed when orphaned child job is updated
+* Set parent job state to failed when orphaned child job is updated 
 
 ## 4.0.12
 **Maintainer**: Sandro Aebischer <aebischer@gyselroth.com>\
@@ -68,13 +96,13 @@
 
 ### Bugfix
 * changed flag option at msg_receive
-
+ 
 ## 4.0.10
 **Maintainer**: Sandro Aebischer <aebischer@gyselroth.com>\
 **Date**: Fri Oct 14 16:45:00 CET 2022
 
 ### Bugfix
-* check option and data before updating an existing job
+* check option and data before updating an existing job 
 
 ## 4.0.9
 **Maintainer**: Sandro Aebischer <aebischer@gyselroth.com>\
@@ -320,7 +348,7 @@
 **Maintainer**: Raffael Sahli <sahli@gyselroth.com>\
 **Date**: Thu Jul 19 11:02:34 CEST 2018
 
-* [FEATURE] Get current job id with getId() in a JobInterface implementation
+* [FEATURE] Get current job id with getId() in a JobInterface implementation 
 
 
 ## 2.0.3
@@ -342,7 +370,7 @@
 **Date**: Wed Mar 28 09:28:23 CET 2018
 
 * [FIX] fixed TaskScheduler\Queue::cleanup, cannot access protected method TaskScheduler\Queue::cleanup()
-* [CHANGE] code improvements, added new tests
+* [CHANGE] code improvements, added new tests 
 
 
 ## 2.0.1
