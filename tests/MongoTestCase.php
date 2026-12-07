@@ -15,6 +15,7 @@ namespace TaskScheduler\Testsuite;
 use MongoDB\Client;
 use MongoDB\Database;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
 
 /**
  * Base class for tests which need a MongoDB (see tests/bootstrap.php).
@@ -72,6 +73,38 @@ abstract class MongoTestCase extends TestCase
         $this->mongoClient = null;
 
         parent::tearDown();
+    }
+
+    /**
+     * Logger mock without expectations. With the environment variable TEST_LOG=1 warnings and
+     * errors (including the exception) are written to STDERR, the production code catches and
+     * logs most failures, without the log a failing test often shows only a wrong status.
+     */
+    protected function createTestLogger(): LoggerInterface
+    {
+        $logger = $this->createMock(LoggerInterface::class);
+
+        if (!getenv('TEST_LOG')) {
+            return $logger;
+        }
+
+        foreach (['emergency', 'alert', 'critical', 'error', 'warning'] as $level) {
+            $logger->method($level)->willReturnCallback(
+                static function ($message, array $context = []) use ($level): void {
+                    $line = '['.$level.'] '.$message;
+                    $e = $context['exception'] ?? null;
+
+                    if ($e instanceof \Throwable) {
+                        $line .= ' => '.get_class($e).' ('.$e->getCode().'): '.$e->getMessage()
+                            .' in '.$e->getFile().':'.$e->getLine();
+                    }
+
+                    fwrite(STDERR, $line.PHP_EOL);
+                }
+            );
+        }
+
+        return $logger;
     }
 
     /**

@@ -36,10 +36,22 @@ class WorkerTest extends MongoTestCase
     public function setUp(): void
     {
         parent::setUp();
-        $this->scheduler = new Scheduler($this->mongodb, $this->createMock(LoggerInterface::class));
+
+        // Scheduler::waitFor() (Process::wait()) loops until the job is done. Limit the loop,
+        // a job which never finishes must fail the test instead of blocking the whole run
+        // (each iteration waits at most maxAwaitTimeMS = 1s for a change stream event).
+        $this->scheduler = $this->getMockBuilder(Scheduler::class)
+            ->setConstructorArgs([$this->mongodb, $this->createTestLogger()])
+            ->onlyMethods(['loop'])
+            ->getMock();
+        $schedulerLoops = 0;
+        $this->scheduler->method('loop')->willReturnCallback(function () use (&$schedulerLoops) {
+            return ++$schedulerLoops <= 30;
+        });
+
         $called = &$this->called;
         $this->worker = $this->getMockBuilder(Worker::class)
-            ->setConstructorArgs([new ObjectId(), $this->scheduler, $this->mongodb, $this->createMock(LoggerInterface::class)])
+            ->setConstructorArgs([new ObjectId(), $this->scheduler, $this->mongodb, $this->createTestLogger()])
             ->onlyMethods(['loop', 'exit'])
             ->getMock();
         $this->worker->method('loop')
@@ -921,7 +933,7 @@ class WorkerTest extends MongoTestCase
 
         $called = 0;
         $worker = $this->getMockBuilder(Worker::class)
-            ->setConstructorArgs([new ObjectId(), $this->scheduler, $this->mongodb, $this->createMock(LoggerInterface::class), $stub_container])
+            ->setConstructorArgs([new ObjectId(), $this->scheduler, $this->mongodb, $this->createTestLogger(), $stub_container])
             ->onlyMethods(['loop'])
             ->getMock();
         $worker->method('loop')

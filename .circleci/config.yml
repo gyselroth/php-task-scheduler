@@ -15,8 +15,7 @@ jobs:
           name: deps
           command: |
             docker-php-ext-install pcntl sysvmsg
-            pecl install mongodb-1.16.2 && docker-php-ext-enable mongodb
-            echo -e "extension = mongodb.so" | tee /usr/local/etc/php/php.ini > /dev/null
+            pecl install mongodb && docker-php-ext-enable mongodb
             curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
 
             apt-get update -y
