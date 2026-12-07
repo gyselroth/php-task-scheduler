@@ -303,7 +303,7 @@ class WorkerTest extends MongoTestCase
 
         $this->worker->processAll();
         $this->worker->processAll();
-        $this->mongodb->{'taskscheduler.jobs'}->deleteOne(['_id' => $job->getId()]);
+        $this->mongodb->selectCollection('taskscheduler.jobs')->deleteOne(['_id' => $job->getId()]);
         $this->worker->cleanup();
         $new = $this->scheduler->getJob($job->getId());
         // BSON values are loaded as new instances, compare by value

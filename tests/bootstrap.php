@@ -76,8 +76,7 @@ require __DIR__.'/../vendor/autoload.php';
                 break;
             case 76: // NoReplicationEnabled
                 $fail('mongod must run as replica set (start it with --replSet rs0)');
-
-                break;
+                // no break: $fail() exits
             default:
                 $fail($e->getMessage());
         }

@@ -290,10 +290,7 @@ class Worker
                     if (null !== $change) {
                         $change = (array) $change;
 
-                        if (
-                            isset($change['fullDocument'])
-                            && null !== $change['fullDocument']
-                        ) {
+                        if (isset($change['fullDocument'])) {
                             $this->queueJob(
                                 (array) $change['fullDocument']
                             );
@@ -1232,7 +1229,6 @@ class Worker
         if (
             $timeout <= 0
             && isset($job['data']['parent'])
-            && null !== $job['data']['parent']
         ) {
             $data = $job['data'];
             if ($data instanceof \Traversable) {
