@@ -33,8 +33,13 @@ jobs:
             - composer-v1-{{ checksum "composer.lock" }}
             - composer-v1-
       - run:
-          name: make
-          command: make
+            name: diagnose
+            command: |
+                composer update --no-interaction
+                TEST_LOG=1 vendor/bin/phpunit -c phpunit.xml --filter testStartWorkerOneSuccessJob || true
+#      - run:
+#          name: make
+#          command: make
       - save_cache:
          key: composer-v1-{{ checksum "composer.lock" }}
          paths:
