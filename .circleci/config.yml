@@ -13,15 +13,15 @@ jobs:
       - checkout
       - run:
           name: deps
+          no_output_timeout: 10m
           command: |
-              apt-get update -y
-              apt-get install -y --no-install-recommends git zip unzip libssl-dev pkg-config
-              docker-php-ext-install pcntl sysvmsg
-              pecl install mongodb
-              docker-php-ext-enable mongodb
-              php --ri mongodb | grep -E "libmongoc (SSL|crypto) =>"
-              php --ri mongodb | grep -q "libmongoc crypto => enabled"
-              curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
+                apt-get update -y
+                apt-get install -y --no-install-recommends git zip unzip libssl-dev pkg-config
+                docker-php-ext-install pcntl sysvmsg
+                yes '' | pecl install mongodb
+                docker-php-ext-enable mongodb
+                php --ri mongodb | grep -q "libmongoc crypto => enabled"
+                curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
       - run:
             name: wait for MongoDB
             command: |
