@@ -1,25 +1,34 @@
 version: 2.1
 
 jobs:
-  build-php-seven-two:
+  build-php-eight-three:
     docker:
-      - image: php:7.2-cli
+      - image: php:8.3-cli
+      - image: mongo:8.0
+        command: ["--replSet", "rs0", "--bind_ip_all"]
+    environment:
+      MONGODB_URI: mongodb://localhost:27017/?directConnection=true
+      MONGODB_REPLSET_HOST: localhost:27017
     steps:
       - checkout
       - run:
           name: deps
           command: |
             docker-php-ext-install pcntl sysvmsg
-            pecl install mongodb-1.16.2 && docker-php-ext-enable mongodb pcntl sysvmsg
+            pecl install mongodb-1.16.2 && docker-php-ext-enable mongodb
             echo -e "extension = mongodb.so" | tee /usr/local/etc/php/php.ini > /dev/null
             curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
 
-            sed -i -e 's/deb.debian.org/archive.debian.org/g' /etc/apt/sources.list
-            sed -i -e 's|security.debian.org|archive.debian.org/|g' /etc/apt/sources.list
-            sed -i -e '/stretch-updates/d' /etc/apt/sources.list
-
             apt-get update -y
             apt-get install -y git zip unzip
+      - run:
+            name: wait for MongoDB
+            command: |
+                for i in $(seq 1 30); do
+                  (echo > /dev/tcp/localhost/27017) 2>/dev/null && exit 0
+                  sleep 1
+                done
+                echo "MongoDB not available" && exit 1
       - restore_cache:
           keys:
             - composer-v1-{{ checksum "composer.lock" }}
@@ -31,40 +40,9 @@ jobs:
          key: composer-v1-{{ checksum "composer.lock" }}
          paths:
            - vendor
-  build-php-seven-three:
-    docker:
-      - image: php:7.3-cli
-    steps:
-      - checkout
-      - run:
-          name: deps
-          command: |
-            docker-php-ext-install pcntl sysvmsg
-            pecl install mongodb-1.16.2 && docker-php-ext-enable mongodb pcntl sysvmsg
-            echo -e "extension = mongodb.so" | tee /usr/local/etc/php/php.ini > /dev/null
-            curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
-
-            sed -i -e 's/deb.debian.org/archive.debian.org/g' /etc/apt/sources.list
-            sed -i -e 's|security.debian.org|archive.debian.org/|g' /etc/apt/sources.list
-            sed -i -e '/stretch-updates/d' /etc/apt/sources.list
-
-            apt-get update -y
-            apt-get install -y git zip unzip
-      - restore_cache:
-          keys:
-            - composer-v1-{{ checksum "composer.lock" }}
-            - composer-v1-
-      - run:
-          name: make
-          command: make
-      - save_cache:
-          key: composer-v1-{{ checksum "composer.lock" }}
-          paths:
-            - vendor
 
 workflows:
   version: 2
   build:
     jobs:
-      - build-php-seven-two
-      - build-php-seven-three
+      - build-php-eight-three

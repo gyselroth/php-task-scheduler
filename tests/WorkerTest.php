@@ -12,12 +12,9 @@ declare(strict_types=1);
 
 namespace TaskScheduler\Testsuite;
 
-use Helmich\MongoMock\MockDatabase;
-use Helmich\MongoMock\MockSession;
 use MongoDB\BSON\ObjectId;
 use MongoDB\BSON\UTCDateTime;
 use PHPUnit\Framework\MockObject\MockObject;
-use PHPUnit\Framework\TestCase;
 use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
 use ReflectionClass;
@@ -30,16 +27,15 @@ use TaskScheduler\Testsuite\Mock\ErrorJobMock;
 use TaskScheduler\Testsuite\Mock\SuccessJobMock;
 use TaskScheduler\Worker;
 
-class WorkerTest extends TestCase
+class WorkerTest extends MongoTestCase
 {
     protected $worker;
     protected $scheduler;
-    protected $mongodb;
     protected $called = 0;
 
     public function setUp(): void
     {
-        $this->mongodb = new MockDatabase();
+        parent::setUp();
         $this->scheduler = new Scheduler($this->mongodb, $this->createMock(LoggerInterface::class));
         $called = &$this->called;
         $this->worker = $this->getMockBuilder(Worker::class)
@@ -47,36 +43,26 @@ class WorkerTest extends TestCase
             ->onlyMethods(['loop', 'exit'])
             ->getMock();
         $this->worker->method('loop')
-            ->will(
-                $this->returnCallback(function () use (&$called) {
-                    if (0 === $called) {
-                        ++$called;
+            ->willReturnCallback(function () use (&$called) {
+                if (0 === $called) {
+                    ++$called;
 
-                        return true;
-                    }
-
-                    return false;
-                })
-            );
-        $this->worker->method('exit')
-            ->will(
-                $this->returnCallback(function () {
                     return true;
-                })
-            );
+                }
 
-        $sessionHandler = new MockSession();
-        $reflection = new \ReflectionClass($this->worker);
-        $reflection_property = $reflection->getProperty('sessionHandler');
-        $reflection_property->setAccessible(true);
-
-        $reflection_property->setValue($this->worker, $sessionHandler);
+                return false;
+            });
+        $this->worker->method('exit')
+            ->willReturn(true);
     }
 
     public function testStartWorkerNoJob()
     {
-        $this->expectException(\Helmich\MongoMock\Exception::class);
+        // Without any job the worker waits on the change stream until loop() ends it.
         $this->worker->processAll();
+
+        $this->assertSame([], self::getProperty('queue')->getValue($this->worker));
+        $this->assertCount(0, iterator_to_array($this->scheduler->getJobs()));
     }
 
     public function testStartWorkerOneSuccessJob()
@@ -308,8 +294,9 @@ class WorkerTest extends TestCase
         $this->mongodb->{'taskscheduler.jobs'}->deleteOne(['_id' => $job->getId()]);
         $this->worker->cleanup();
         $new = $this->scheduler->getJob($job->getId());
-        $this->assertSame($new->getId(), $job->getId());
-        $this->assertSame($new->toArray()['created'], $job->toArray()['created']);
+        // BSON values are loaded as new instances, compare by value
+        $this->assertEquals($new->getId(), $job->getId());
+        $this->assertEquals($new->toArray()['created'], $job->toArray()['created']);
         $this->assertSame(JobInterface::STATUS_WAITING, $job->getStatus());
         $newOptions = $new->toArray()['options'];
         $this->assertSame($newOptions['at'], $job->getOptions()['at']);
@@ -480,7 +467,7 @@ class WorkerTest extends TestCase
         $new = $this->worker->timeout();
         $new = $this->scheduler->getJob($new);
         $this->assertSame(1, $new->getOptions()['retry']);
-        $this->assertNotSame($job['_id'], $new->getId());
+        $this->assertNotEquals($job['_id'], $new->getId());
     }
 
     public function testProcessErrorJobRetry()
@@ -726,7 +713,7 @@ class WorkerTest extends TestCase
         $new = $this->worker->cleanup();
 
         $this->assertInstanceOf(ObjectId::class, $new);
-        $this->assertNotSame($job->getId(), $new);
+        $this->assertNotEquals($job->getId(), $new);
     }
 
     public function testPollStaleJobsProcessesWaitingJobWhichWasNotPickedUp()
@@ -810,13 +797,28 @@ class WorkerTest extends TestCase
             $debug[] = $message;
         });
 
-        $worker = $this->buildWorkerFailingOnCommit(
-            new \MongoDB\Driver\Exception\RuntimeException('WriteConflict', 112),
-            $logger
-        );
+        $worker = $this->getMockBuilder(Worker::class)
+            ->setConstructorArgs([new ObjectId(), $this->scheduler, $this->mongodb, $logger])
+            ->onlyMethods(['loop', 'exit'])
+            ->getMock();
 
         $job = $this->scheduler->addJob('test', ['foo' => 'bar'])->toArray();
-        $result = self::getMethod('collectJob')->invokeArgs($worker, [$job, JobInterface::STATUS_PROCESSING, JobInterface::STATUS_WAITING]);
+
+        // Another "worker" modifies the job within its own, still open transaction. The
+        // transaction of collectJob() then fails with a real WriteConflict (code 112).
+        $session = $this->mongodb->getManager()->startSession();
+        $session->startTransaction();
+        $this->jobCollection()->updateOne(
+            ['_id' => $job['_id']],
+            ['$set' => ['worker' => new ObjectId()]],
+            ['session' => $session]
+        );
+
+        try {
+            $result = self::getMethod('collectJob')->invokeArgs($worker, [$job, JobInterface::STATUS_PROCESSING, JobInterface::STATUS_WAITING]);
+        } finally {
+            $session->abortTransaction();
+        }
 
         $this->assertFalse($result);
         $this->assertNotEmpty(array_filter($debug, function ($message) {
@@ -923,24 +925,15 @@ class WorkerTest extends TestCase
             ->onlyMethods(['loop'])
             ->getMock();
         $worker->method('loop')
-            ->will(
-                $this->returnCallback(function () use (&$called) {
-                    if (0 === $called) {
-                        ++$called;
+            ->willReturnCallback(function () use (&$called) {
+                if (0 === $called) {
+                    ++$called;
 
-                        return true;
-                    }
+                    return true;
+                }
 
-                    return false;
-                })
-            );
-
-        $sessionHandler = new MockSession();
-        $reflection = new \ReflectionClass($this->worker);
-        $reflection_property = $reflection->getProperty('sessionHandler');
-        $reflection_property->setAccessible(true);
-
-        $reflection_property->setValue($worker, $sessionHandler);
+                return false;
+            });
 
         return $worker;
     }
