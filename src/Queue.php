@@ -435,8 +435,7 @@ class Queue
             // This keeps the parent's failure from interrupting its siblings.
             $data = $orphanedProc->getData();
             $isChildJob = is_array($data)
-                && isset($data['parent'])
-                && null !== $data['parent'];
+                && isset($data['parent']);
             $hasChildProcs = false;
 
             foreach ($this->scheduler->getChildProcs($orphanedProc->getId()) as $childProc) {
@@ -748,10 +747,7 @@ class Queue
         $timedOutJobIds = [];
 
         foreach ($waitingJobs as $job) {
-            if (
-                !isset($job['started'])
-                || null === $job['started']
-            ) {
+            if (!isset($job['started'])) {
                 continue;
             }
 

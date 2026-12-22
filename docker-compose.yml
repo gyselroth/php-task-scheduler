@@ -1,0 +1,26 @@
+# Lokale Testumgebung: PHP + MongoDB (Replica Set mit einem Knoten).
+#
+#   docker compose run --rm php                         # composer install + alle Tests
+#   docker compose run --rm php vendor/bin/phpunit --filter WorkerTest
+#   docker compose down                                 # MongoDB wieder stoppen
+services:
+  mongo:
+    image: mongo:8.0
+    # Change Streams und Transaktionen brauchen ein Replica Set,
+    # tests/bootstrap.php führt rs.initiate() automatisch aus.
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+
+  php:
+    build: .
+    init: true                     # beendete Worker-Prozesse sauber aufräumen
+    volumes:
+      - .:/app
+    working_dir: /app
+    depends_on:
+      - mongo
+    environment:
+      MONGODB_URI: mongodb://mongo:27017/?directConnection=true
+      # Adresse, unter der sich der Knoten im Replica Set einträgt.
+      # Muss vom PHP-Container UND vom Mongo-Container aus erreichbar sein.
+      MONGODB_REPLSET_HOST: mongo:27017
+    command: ["sh", "-c", "composer install --no-interaction --prefer-dist && vendor/bin/phpunit -c phpunit.xml"]

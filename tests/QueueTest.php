@@ -12,10 +12,8 @@ declare(strict_types=1);
 
 namespace TaskScheduler\Testsuite;
 
-use Helmich\MongoMock\MockDatabase;
 use League\Event\Emitter;
 use MongoDB\BSON\ObjectId;
-use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use ReflectionClass;
 use ReflectionMethod;
@@ -25,16 +23,15 @@ use TaskScheduler\Scheduler;
 use TaskScheduler\WorkerFactoryInterface;
 use TaskScheduler\WorkerManager;
 
-class QueueTest extends TestCase
+class QueueTest extends MongoTestCase
 {
     protected $queue;
     protected $scheduler;
     protected $called = 0;
-    protected $mongodb;
 
     public function setUp(): void
     {
-        $this->mongodb = new MockDatabase();
+        parent::setUp();
         $this->scheduler = new Scheduler($this->mongodb, $this->createMock(LoggerInterface::class));
         $this->resetSystemVQueues();
         $this->queue = $this->buildQueue();
@@ -48,6 +45,8 @@ class QueueTest extends TestCase
         // Queue::process() registers signal handlers, do not leak that into other tests.
         pcntl_signal(SIGCHLD, SIG_DFL);
         pcntl_sigprocmask(SIG_UNBLOCK, [SIGCHLD]);
+
+        parent::tearDown();
     }
 
     public function testProcess()
@@ -103,7 +102,9 @@ class QueueTest extends TestCase
 
         $start = microtime(true);
         $method = self::getMethod('handleJob');
-        $result = $method->invokeArgs($queue, [['_id' => new ObjectId(), 'status' => 0]]);
+        $result = $this->withErrorExceptions(function () use ($method, $queue) {
+            return $method->invokeArgs($queue, [['_id' => new ObjectId(), 'status' => 0]]);
+        });
 
         $this->assertSame($queue, $result);
         $this->assertLessThan(5, microtime(true) - $start);
@@ -130,7 +131,9 @@ class QueueTest extends TestCase
 
         $id = new ObjectId();
         $method = self::getMethod('handleJob');
-        $method->invokeArgs($queue, [['_id' => $id, 'status' => 0]]);
+        $this->withErrorExceptions(function () use ($method, $queue, $id) {
+            $method->invokeArgs($queue, [['_id' => $id, 'status' => 0]]);
+        });
         pcntl_waitpid($pid, $status);
 
         $found = false;
@@ -262,27 +265,21 @@ class QueueTest extends TestCase
                 $logger ?? $this->createMock(LoggerInterface::class),
                 $emitter,
             ])
-            ->setMethods($methods)
+            ->onlyMethods($methods)
             ->getMock();
 
         $queue->method('loop')
-            ->will(
-                $this->returnCallback(function () use (&$called) {
-                    if (0 === $called) {
-                        ++$called;
+            ->willReturnCallback(function () use (&$called) {
+                if (0 === $called) {
+                    ++$called;
 
-                        return true;
-                    }
-
-                    return false;
-                })
-            );
-        $queue->method('exit')
-            ->will(
-                $this->returnCallback(function () {
                     return true;
-                })
-            );
+                }
+
+                return false;
+            });
+        $queue->method('exit')
+            ->willReturn(true);
 
         return $queue;
     }
@@ -318,12 +315,8 @@ class QueueTest extends TestCase
 
         foreach ([900, 200, 50, 0] as $size) {
             while (true) {
-                try {
-                    if (!msg_send($queue, 99, ['x' => str_repeat('x', $size)], true, false, $errno)) {
-                        break;
-                    }
-                } catch (\Throwable $e) {
-                    // phpunit turns the warning of a full queue into an exception
+                // @: a full queue raises a warning (EAGAIN), that is the expected end
+                if (!@msg_send($queue, 99, ['x' => str_repeat('x', $size)], true, false, $errno)) {
                     break;
                 }
 

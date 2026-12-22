@@ -100,7 +100,7 @@ class Process
      */
     public function getWorker(): ?ObjectId
     {
-        if (!isset($this->job['worker']) || null === $this->job['worker']) {
+        if (!isset($this->job['worker'])) {
             return null;
         }
 
