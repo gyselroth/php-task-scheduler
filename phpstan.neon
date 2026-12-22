@@ -1,7 +1,5 @@
 parameters:
-    autoload_directories:
-        - %rootDir%/../../../src
-        - %rootDir%/../../../tests
-
-includes:
-    - vendor/phpstan/phpstan/conf/config.level4.neon
+    level: 4
+    paths:
+        - src
+        - tests

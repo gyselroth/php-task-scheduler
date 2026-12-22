@@ -12,9 +12,7 @@ declare(strict_types=1);
 
 namespace TaskScheduler\Testsuite;
 
-use Helmich\MongoMock\MockDatabase;
 use MongoDB\BSON\ObjectId;
-use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use ReflectionClass;
 use ReflectionMethod;
@@ -26,53 +24,67 @@ use TaskScheduler\Worker;
 use TaskScheduler\WorkerFactoryInterface;
 use TaskScheduler\WorkerManager;
 
-class WorkerManagerTest extends TestCase
+class WorkerManagerTest extends MongoTestCase
 {
     protected $manager;
     protected $called = 1;
-    protected $mongodb;
     protected $scheduler;
 
     public function setUp(): void
     {
-        $this->mongodb = new MockDatabase();
+        parent::setUp();
         $this->scheduler = new Scheduler($this->mongodb, $this->createMock(LoggerInterface::class));
         $worker = $this->createMock(Worker::class);
         $factory = $this->createMock(WorkerFactoryInterface::class);
 
         //make sure we provide a worker process which is long enaugh alive to run tests
-        $factory->method('buildWorker')->will($this->returnCallback(function () use ($worker) {
+        $factory->method('buildWorker')->willReturnCallback(function () use ($worker) {
             sleep(2);
 
             return $worker;
-        }));
+        });
 
         msg_remove_queue(msg_get_queue(ftok(__DIR__.'/../src/Queue.php', 't')));
         msg_remove_queue(msg_get_queue(ftok(__DIR__.'/../src/Queue.php', 'e')));
         $called = &$this->called;
         $this->manager = $this->getMockBuilder(WorkerManager::class)
             ->setConstructorArgs([$this->mongodb, $factory, $this->createMock(LoggerInterface::class), $this->scheduler])
-            ->setMethods(['loop', 'exit'])
+            ->onlyMethods(['loop', 'exit'])
             ->getMock();
 
         $this->manager->method('loop')
-            ->will(
-                $this->returnCallback(function () use (&$called) {
-                    if (0 === $called) {
-                        return false;
-                    }
+            ->willReturnCallback(function () use (&$called) {
+                if (0 === $called) {
+                    return false;
+                }
 
-                    --$called;
+                --$called;
 
-                    return true;
-                })
-            );
+                return true;
+            });
         $this->manager->method('exit')
-            ->will(
-                $this->returnCallback(function () {
-                    return true;
-                })
-            );
+            ->willReturn(true);
+    }
+
+    public function tearDown(): void
+    {
+        // Workers still running (each mocked worker lives about two seconds) would report
+        // to the message queues which the next test removes (msg_send() warnings), kill them.
+        // The SIGCHLD handler registered by process() stays bound to this manager: if it runs
+        // after the next setUp() removed the message queues it reports to an invalid queue.
+        // Therefore block SIGCHLD, reap the workers here and reset the handler.
+        pcntl_sigprocmask(SIG_BLOCK, [SIGCHLD]);
+
+        foreach (self::getMethod('getForks')->invokeArgs($this->manager, []) as $pid) {
+            @posix_kill((int) $pid, SIGKILL);
+            pcntl_waitpid((int) $pid, $status);
+        }
+
+        self::getProperty('forks')->setValue($this->manager, []);
+        pcntl_signal(SIGCHLD, SIG_DFL);
+        pcntl_sigprocmask(SIG_UNBLOCK, [SIGCHLD]);
+
+        parent::tearDown();
     }
 
     public function testStartInitialDefaultWorkers()
@@ -438,11 +450,8 @@ class WorkerManagerTest extends TestCase
 
         foreach ([900, 200, 50, 0] as $size) {
             while (true) {
-                try {
-                    if (!msg_send($events, 99, ['x' => str_repeat('x', $size)], true, false, $errno)) {
-                        break;
-                    }
-                } catch (\Throwable $e) {
+                // @: a full queue raises a warning (EAGAIN), that is the expected end
+                if (!@msg_send($events, 99, ['x' => str_repeat('x', $size)], true, false, $errno)) {
                     break;
                 }
 
@@ -454,10 +463,12 @@ class WorkerManagerTest extends TestCase
 
         $start = microtime(true);
         $method = self::getMethod('sendMessage');
-        $result = $method->invokeArgs($this->manager, [WorkerManager::TYPE_WORKER_SPAWN, [
-            '_id' => new ObjectId(),
-            'pid' => 1,
-        ]]);
+        $result = $this->withErrorExceptions(function () use ($method) {
+            return $method->invokeArgs($this->manager, [WorkerManager::TYPE_WORKER_SPAWN, [
+                '_id' => new ObjectId(),
+                'pid' => 1,
+            ]]);
+        });
 
         $this->assertFalse($result);
         $this->assertLessThan(5, microtime(true) - $start);
@@ -578,8 +589,9 @@ class WorkerManagerTest extends TestCase
         $this->assertNotSame((string) getmypid(), file_get_contents($file));
         $this->assertContains((string) $job->getId(), self::getProperty('sent_notifications')->getValue($this->manager));
 
-        // reap the child
-        pcntl_waitpid(-1, $status, WNOHANG);
+        // Wait until the child has finished completely: it uses the MongoDB connection
+        // inherited from this process and must not use it at the same time as this process.
+        pcntl_waitpid(-1, $status);
         @unlink($file);
     }
 
@@ -617,9 +629,9 @@ class WorkerManagerTest extends TestCase
             usleep(100000);
         }
 
-        usleep(300000);
+        // see testCancellationNotificationRunsInSeparateProcess()
+        pcntl_waitpid(-1, $status);
         $this->assertSame('x', file_get_contents($file));
-        pcntl_waitpid(-1, $status, WNOHANG);
         @unlink($file);
     }
 

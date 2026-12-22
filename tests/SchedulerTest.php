@@ -12,11 +12,8 @@ declare(strict_types=1);
 
 namespace TaskScheduler\Testsuite;
 
-use Helmich\MongoMock\MockDatabase;
-use Helmich\MongoMock\MockSession;
 use MongoDB\BSON\ObjectId;
 use MongoDB\BSON\UTCDateTime;
-use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use TaskScheduler\Exception\InvalidArgumentException;
 use TaskScheduler\Exception\JobNotFoundException;
@@ -25,21 +22,14 @@ use TaskScheduler\JobInterface;
 use TaskScheduler\Process;
 use TaskScheduler\Scheduler;
 
-class SchedulerTest extends TestCase
+class SchedulerTest extends MongoTestCase
 {
     protected $scheduler;
 
     public function setUp(): void
     {
-        $mongodb = new MockDatabase();
-        $this->scheduler = new Scheduler($mongodb, $this->createMock(LoggerInterface::class));
-        $sessionHandler = new MockSession();
-
-        $reflection = new \ReflectionClass($this->scheduler);
-        $reflection_property = $reflection->getProperty('sessionHandler');
-        $reflection_property->setAccessible(true);
-
-        $reflection_property->setValue($this->scheduler, $sessionHandler);
+        parent::setUp();
+        $this->scheduler = new Scheduler($this->mongodb, $this->createMock(LoggerInterface::class));
     }
 
     public function testAddJob()
@@ -72,7 +62,8 @@ class SchedulerTest extends TestCase
             Scheduler::OPTION_ID => $id,
         ]);
 
-        $this->assertSame($id, $job->getId());
+        // ObjectIds are value objects, the loaded job holds another instance
+        $this->assertEquals($id, $job->getId());
     }
 
     public function testAddJobWithCustomIdAlreadyExists()
@@ -110,7 +101,7 @@ class SchedulerTest extends TestCase
         $job_add = $this->scheduler->addJob('test', ['foo' => 'bar']);
         $job_get = $this->scheduler->getJob($job_add->getId());
         $this->assertInstanceOf(Process::class, $job_get);
-        $this->assertSame($job_add->getId(), $job_get->getId());
+        $this->assertEquals($job_add->getId(), $job_get->getId());
     }
 
     public function testGetJobs()
@@ -118,7 +109,7 @@ class SchedulerTest extends TestCase
         $job = $this->scheduler->addJob('test', ['foo' => 'bar']);
         $jobs = $this->scheduler->getJobs();
         $jobs = iterator_to_array($jobs);
-        $this->assertSame($jobs[0]->getId(), $job->getId());
+        $this->assertEquals($jobs[0]->getId(), $job->getId());
         $this->assertInstanceOf(Process::class, $jobs[0]);
     }
 
@@ -318,8 +309,7 @@ class SchedulerTest extends TestCase
 
     public function testInitChangeDefaultJobOptions()
     {
-        $mongodb = new MockDatabase();
-        $scheduler = new Scheduler($mongodb, $this->createMock(LoggerInterface::class), [
+        $scheduler = new Scheduler($this->mongodb, $this->createMock(LoggerInterface::class), [
             'default_retry' => 1,
             'default_at' => 1000000,
             'default_retry_interval' => 1,
@@ -376,14 +366,39 @@ class SchedulerTest extends TestCase
 
     public function testListen()
     {
-        $called = false;
-        $job = $this->scheduler->addJob('test', 'foobar');
-        $this->scheduler->listen(function (Process $process) use (&$called) {
-            $called = true;
+        $scheduler = $this->getMockBuilder(Scheduler::class)
+            ->setConstructorArgs([$this->mongodb, $this->createMock(LoggerInterface::class)])
+            ->onlyMethods(['loop'])
+            ->getMock();
+
+        $job = $scheduler->addJob('test', 'foobar');
+        $collection = $this->mongodb->{$scheduler->getJobQueue()};
+
+        // A change stream only reports changes made after it was opened, therefore the job
+        // is changed from within the (mocked) loop. The iteration limit prevents a hanging
+        // test if the event never arrives (each iteration waits at most maxAwaitTimeMS).
+        $iterations = 0;
+        $scheduler->method('loop')->willReturnCallback(
+            function () use (&$iterations, $collection, $job) {
+                if (0 === $iterations) {
+                    $collection->updateOne(
+                        ['_id' => $job->getId()],
+                        ['$set' => ['progress' => 1.0]]
+                    );
+                }
+
+                return ++$iterations <= 20;
+            }
+        );
+
+        $called = null;
+        $scheduler->listen(function (Process $process) use (&$called) {
+            $called = $process;
 
             return true;
-        }, ['_id' => $job->getId()]);
+        }, ['fullDocument._id' => $job->getId()]);
 
-        $this->assertTrue($called);
+        $this->assertInstanceOf(Process::class, $called);
+        $this->assertEquals($job->getId(), $called->getId());
     }
 }
