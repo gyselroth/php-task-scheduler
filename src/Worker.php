@@ -161,6 +161,9 @@ class Worker
             return null;
         }
 
+        // Must happen before TIMEOUT is published, see processJob().
+        $this->notifyJob($job, JobInterface::STATUS_TIMEOUT);
+
         // Child timeouts only affect that child. In particular, do not retry
         // the root job and do not propagate TIMEOUT to the parent or siblings.
         $newJob = null;
@@ -844,6 +847,27 @@ class Worker
                 return;
             }
 
+            // Failures are notified before the terminal status is stored. Pass
+            // the job as it will look like afterwards.
+            $liveJob['status'] = $status;
+
+            if ($status >= JobInterface::STATUS_DONE && empty($liveJob['ended'])) {
+                $liveJob['ended'] = new UTCDateTime();
+            }
+
+            // Sending may take a while, do not let the orphan recovery take
+            // over the job in the meantime.
+            $this->db
+                ->{$this->scheduler->getJobQueue()}
+                ->updateOne(
+                    [
+                        '_id' => $job['_id'],
+                        'status' => JobInterface::STATUS_PROCESSING,
+                        'worker' => $this->id,
+                    ],
+                    ['$set' => ['alive' => new UTCDateTime()]]
+                );
+
             $instance->notification($status, $liveJob);
 
             $this->db
@@ -1357,6 +1381,22 @@ class Worker
             );
 
             /*
+             * Send the notification before publishing the FAILED state, for
+             * every kind of failure: WorkerManager reacts to the terminal
+             * status change with a SIGKILL, a notification which is sent
+             * afterwards (updateJob()) is killed halfway.
+             *
+             * It is also sent before the retry gets created: if this worker is
+             * terminated or considered orphaned while the notification is
+             * sent, the recovery path reschedules the job and there is no
+             * second retry.
+             *
+             * notifyJob() is idempotent via notification_sent, so the hook in
+             * updateJob() can remain in place.
+             */
+            $this->notifyJob($job, JobInterface::STATUS_FAILED);
+
+            /*
              * Create the retry before publishing the FAILED state. The worker
              * manager reacts to FAILED change-stream events by terminating the
              * worker. If FAILED is written first, the manager can SIGKILL this
@@ -1397,17 +1437,17 @@ class Worker
             }
 
             /*
-             * ChildJobFailure is thrown by the parent after all children have
-             * finished. Publish the parent's notification before changing its
-             * status: WorkerManager reacts to the terminal status change and
-             * may terminate this worker before the normal post-update
-             * notification hook gets a chance to run.
+             * A failed child must fail its parent, but it must not cancel
+             * the parent's other children. Those siblings are independent
+             * queue entries and must be allowed to finish normally.
+             * Other parent failures retain the existing cascade behaviour.
              *
-             * notifyJob() is idempotent via notification_sent, so the normal
-             * updateJob() hook below can remain in place.
+             * The cascade must run before FAILED is published for the parent,
+             * otherwise WorkerManager may kill this worker first and the
+             * child jobs would stay pending.
              */
-            if ($e instanceof ChildJobFailure) {
-                $this->notifyJob(
+            if (!$e instanceof ChildJobFailure) {
+                $this->updateChildJobs(
                     $job,
                     JobInterface::STATUS_FAILED
                 );
@@ -1417,19 +1457,6 @@ class Worker
                 $job,
                 JobInterface::STATUS_FAILED
             );
-
-            /*
-             * A failed child must fail its parent, but it must not cancel
-             * the parent's other children. Those siblings are independent
-             * queue entries and must be allowed to finish normally.
-             * Other parent failures retain the existing cascade behaviour.
-             */
-            if (!$e instanceof ChildJobFailure) {
-                $this->updateChildJobs(
-                    $job,
-                    JobInterface::STATUS_FAILED
-                );
-            }
 
             $this->current_job = null;
 

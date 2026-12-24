@@ -20,6 +20,7 @@ use Psr\Log\LoggerInterface;
 use ReflectionClass;
 use ReflectionMethod;
 use ReflectionProperty;
+use TaskScheduler\AbstractJob;
 use TaskScheduler\Exception\InvalidJobException;
 use TaskScheduler\JobInterface;
 use TaskScheduler\Scheduler;
@@ -797,6 +798,67 @@ class WorkerTest extends MongoTestCase
     }
 
     /**
+     * The worker manager kills the worker as soon as FAILED/TIMEOUT is published, therefore
+     * the notification must be finished while the job is still processing.
+     */
+    public function testNotificationIsSentBeforeFailedStatusIsPublished(): void
+    {
+        $job = $this->createNotifyingJob(true);
+        $worker = $this->createWorkerForJobInstance($job);
+        $process = $this->scheduler->addJob(get_class($job), ['foo' => 'bar'], ['retry' => 1]);
+
+        $worker->processOne($process->getId());
+
+        $this->assertSame([[
+            'status' => JobInterface::STATUS_FAILED,
+            'job_status' => JobInterface::STATUS_FAILED,
+            'has_ended' => true,
+            'stored_status' => JobInterface::STATUS_PROCESSING,
+        ]], $job->notifications);
+        $this->assertSame(JobInterface::STATUS_FAILED, $this->scheduler->getJob($process->getId())->getStatus());
+        // the retry is still scheduled, exactly once
+        $this->assertCount(1, iterator_to_array($this->scheduler->getJobs(), false));
+    }
+
+    public function testChildJobsAreFailedBeforeFailedStatusOfParentIsPublished(): void
+    {
+        $job = $this->createNotifyingJob(true);
+        $worker = $this->createWorkerForJobInstance($job, ['updateJob']);
+        $parent = $this->scheduler->addJob(get_class($job), ['foo' => 'bar']);
+        $child = $this->scheduler->addJob(SuccessJobMock::class, ['parent' => $parent->getId()]);
+        $childStatus = null;
+
+        $worker->expects($this->once())
+            ->method('updateJob')
+            ->with($this->anything(), JobInterface::STATUS_FAILED)
+            ->willReturnCallback(function () use ($child, &$childStatus) {
+                $childStatus = $this->scheduler->getJob($child->getId())->getStatus();
+
+                return true;
+            });
+
+        $worker->processOne($parent->getId());
+
+        $this->assertSame(JobInterface::STATUS_FAILED, $childStatus);
+    }
+
+    public function testNotificationIsSentBeforeTimeoutStatusIsPublished(): void
+    {
+        $job = $this->createNotifyingJob(false);
+        $worker = $this->createWorkerForJobInstance($job, ['killProcess']);
+        $process = $this->scheduler->addJob(get_class($job), ['foo' => 'bar']);
+        self::getMethod('collectJob')->invokeArgs($worker, [$process->toArray(), JobInterface::STATUS_PROCESSING]);
+        self::getProperty('current_job')->setValue($worker, $process->toArray());
+
+        $worker->timeout();
+
+        $this->assertCount(1, $job->notifications);
+        $this->assertSame(JobInterface::STATUS_TIMEOUT, $job->notifications[0]['status']);
+        $this->assertSame(JobInterface::STATUS_PROCESSING, $job->notifications[0]['stored_status']);
+        $this->assertSame(JobInterface::STATUS_TIMEOUT, $this->scheduler->getJob($process->getId())->getStatus());
+    }
+
+    /**
      * Several workers (on several pods) try to claim the same job, losing a race is expected
      * and must not be logged as error.
      */
@@ -966,5 +1028,53 @@ class WorkerTest extends MongoTestCase
         $method->setAccessible(true);
 
         return $method;
+    }
+
+    /**
+     * Job which records its notifications and the status stored in the database at that time.
+     */
+    private function createNotifyingJob(bool $fail): AbstractJob
+    {
+        return new class($this->scheduler, $fail) extends AbstractJob {
+            public $notifications = [];
+            private $testScheduler;
+            private $fail;
+
+            public function __construct(Scheduler $scheduler, bool $fail)
+            {
+                $this->testScheduler = $scheduler;
+                $this->fail = $fail;
+            }
+
+            public function start(): bool
+            {
+                if ($this->fail) {
+                    throw new \Exception('fail');
+                }
+
+                return true;
+            }
+
+            public function notification($status, $job)
+            {
+                $this->notifications[] = [
+                    'status' => $status,
+                    'job_status' => $job['status'],
+                    'has_ended' => !empty($job['ended']),
+                    'stored_status' => $this->testScheduler->getJob($job['_id'])->getStatus(),
+                ];
+            }
+        };
+    }
+
+    private function createWorkerForJobInstance(AbstractJob $job, array $methods = []): Worker
+    {
+        $container = $this->createMock(ContainerInterface::class);
+        $container->method('get')->willReturn($job);
+
+        return $this->getMockBuilder(Worker::class)
+            ->setConstructorArgs([new ObjectId(), $this->scheduler, $this->mongodb, $this->createTestLogger(), $container])
+            ->onlyMethods(array_merge(['loop', 'exit'], $methods))
+            ->getMock();
     }
 }
