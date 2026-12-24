@@ -25,6 +25,7 @@ use TaskScheduler\Exception\InvalidJobException;
 use TaskScheduler\JobInterface;
 use TaskScheduler\Scheduler;
 use TaskScheduler\Testsuite\Mock\ErrorJobMock;
+use TaskScheduler\Testsuite\Mock\NotifyingJobMock;
 use TaskScheduler\Testsuite\Mock\SuccessJobMock;
 use TaskScheduler\Worker;
 
@@ -803,7 +804,7 @@ class WorkerTest extends MongoTestCase
      */
     public function testNotificationIsSentBeforeFailedStatusIsPublished(): void
     {
-        $job = $this->createNotifyingJob(true);
+        $job = new NotifyingJobMock($this->scheduler, true);
         $worker = $this->createWorkerForJobInstance($job);
         $process = $this->scheduler->addJob(get_class($job), ['foo' => 'bar'], ['retry' => 1]);
 
@@ -822,7 +823,7 @@ class WorkerTest extends MongoTestCase
 
     public function testChildJobsAreFailedBeforeFailedStatusOfParentIsPublished(): void
     {
-        $job = $this->createNotifyingJob(true);
+        $job = new NotifyingJobMock($this->scheduler, true);
         $worker = $this->createWorkerForJobInstance($job, ['updateJob']);
         $parent = $this->scheduler->addJob(get_class($job), ['foo' => 'bar']);
         $child = $this->scheduler->addJob(SuccessJobMock::class, ['parent' => $parent->getId()]);
@@ -844,7 +845,7 @@ class WorkerTest extends MongoTestCase
 
     public function testNotificationIsSentBeforeTimeoutStatusIsPublished(): void
     {
-        $job = $this->createNotifyingJob(false);
+        $job = new NotifyingJobMock($this->scheduler, false);
         $worker = $this->createWorkerForJobInstance($job, ['killProcess']);
         $process = $this->scheduler->addJob(get_class($job), ['foo' => 'bar']);
         self::getMethod('collectJob')->invokeArgs($worker, [$process->toArray(), JobInterface::STATUS_PROCESSING]);
@@ -1031,42 +1032,8 @@ class WorkerTest extends MongoTestCase
     }
 
     /**
-     * Job which records its notifications and the status stored in the database at that time.
+     * @return MockObject&Worker
      */
-    private function createNotifyingJob(bool $fail): AbstractJob
-    {
-        return new class($this->scheduler, $fail) extends AbstractJob {
-            public $notifications = [];
-            private $testScheduler;
-            private $fail;
-
-            public function __construct(Scheduler $scheduler, bool $fail)
-            {
-                $this->testScheduler = $scheduler;
-                $this->fail = $fail;
-            }
-
-            public function start(): bool
-            {
-                if ($this->fail) {
-                    throw new \Exception('fail');
-                }
-
-                return true;
-            }
-
-            public function notification($status, $job)
-            {
-                $this->notifications[] = [
-                    'status' => $status,
-                    'job_status' => $job['status'],
-                    'has_ended' => !empty($job['ended']),
-                    'stored_status' => $this->testScheduler->getJob($job['_id'])->getStatus(),
-                ];
-            }
-        };
-    }
-
     private function createWorkerForJobInstance(AbstractJob $job, array $methods = []): Worker
     {
         $container = $this->createMock(ContainerInterface::class);
