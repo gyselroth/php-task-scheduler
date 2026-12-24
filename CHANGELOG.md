@@ -1,3 +1,19 @@
+## 5.1.1
+**Maintainer**: Sandro Aebischer <aebischer@gyselroth.com>\
+**Date**: Thu Dec 24 13:15:00 CET 2026
+
+### Feature
+* fix in notification order
+
+## 5.1.0
+**Maintainer**: Sandro Aebischer <aebischer@gyselroth.com>\
+**Date**: Tue Dec 22 23:18:00 CET 2026
+
+### Feature
+* PHP Update 8.3
+* Tests now run against a real MongoDB replica set instead of mongomock repo
+* Upgrade to PHPUnit 11 and PHPStan 2
+
 ## 4.1.3
 **Maintainer**: Sandro Aebischer <aebischer@gyselroth.com>\
 **Date**: Thu Dec 03 00:20:00 CET 2026
