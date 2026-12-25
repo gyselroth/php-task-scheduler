@@ -89,6 +89,13 @@ class Worker
     protected $sessionHandler;
 
     /**
+     * Only process jobs which have a parent.
+     *
+     * @var bool
+     */
+    protected $childJobsOnly = false;
+
+    /**
      * Init worker.
      */
     public function __construct(
@@ -105,6 +112,16 @@ class Worker
         $this->logger = $logger;
         $this->sessionHandler = new SessionHandler($this->db, $this->logger);
         $this->container = $container;
+    }
+
+    /**
+     * Only process child jobs (jobs with a parent), see WorkerManager::needsChildWorker().
+     */
+    public function setChildJobsOnly(bool $childJobsOnly): self
+    {
+        $this->childJobsOnly = $childJobsOnly;
+
+        return $this;
     }
 
     /**
@@ -240,7 +257,7 @@ class Worker
          * because collectJob() performs an atomic status/worker check.
          */
         $jobs = $collection->find(
-            [
+            $this->getJobTypeFilter() + [
                 'worker' => null,
                 '$or' => [
                     [
@@ -337,7 +354,7 @@ class Worker
         $now = time();
 
         $jobs = $collection->find(
-            [
+            $this->getJobTypeFilter() + [
                 'worker' => null,
                 'options.force_spawn' => ['$ne' => true],
                 '$or' => [
@@ -378,6 +395,14 @@ class Worker
 
             $this->queueJob($job);
         }
+    }
+
+    /**
+     * Query filter for the jobs this worker is allowed to process.
+     */
+    protected function getJobTypeFilter(): array
+    {
+        return $this->childJobsOnly ? ['data.parent' => ['$ne' => null]] : [];
     }
 
     /**
@@ -552,6 +577,11 @@ class Worker
             !isset($job['_id'], $job['status'])
             || !isset($job['options'])
         ) {
+            return false;
+        }
+
+        // $job['data'] is an array or a BSON document (change stream)
+        if ($this->childJobsOnly && !isset($job['data']['parent'])) {
             return false;
         }
 

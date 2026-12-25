@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace TaskScheduler;
 
 use MongoDB\BSON\ObjectId;
+use MongoDB\BSON\UTCDateTime;
 use MongoDB\Database;
 use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
@@ -93,6 +94,13 @@ class WorkerManager
     protected $last_heartbeat = 0;
 
     protected $onhold = [];
+
+    /**
+     * ID of the worker which is reserved for child jobs (null if there is none).
+     *
+     * @var null|string
+     */
+    protected $child_worker;
 
     protected $factory;
 
@@ -300,6 +308,75 @@ class WorkerManager
         } finally {
             $this->unblockSigchld($blocked);
         }
+
+        $this->spawnWorkerForWaitingJobs();
+    }
+
+    /**
+     * Spawn a worker if jobs are waiting and max_children is not reached.
+     *
+     * New workers are otherwise only spawned by job events. If a worker gets killed while jobs
+     * are already waiting there is no further event, and min_children may be satisfied by a
+     * worker which is blocked by a parent job waiting for exactly those jobs.
+     */
+    protected function spawnWorkerForWaitingJobs(): void
+    {
+        if (
+            self::PM_DYNAMIC !== $this->pm
+            || $this->shutting_down
+            || $this->count() >= $this->max_children
+        ) {
+            return;
+        }
+
+        try {
+            $job = $this->db->{$this->scheduler->getJobQueue()}->findOne(
+                [
+                    'status' => JobInterface::STATUS_WAITING,
+                    'worker' => null,
+                    'options.force_spawn' => ['$ne' => true],
+                    'created' => ['$lt' => new UTCDateTime((time() - 10) * 1000)],
+                ],
+                ['projection' => ['_id' => 1]]
+            );
+        } catch (\Throwable $e) {
+            $this->logger->error('failed to look for waiting jobs', [
+                'category' => get_class($this),
+                'exception' => $e,
+            ]);
+
+            return;
+        }
+
+        if (null === $job) {
+            return;
+        }
+
+        $this->logger->info(
+            'jobs are waiting and max_children is not reached, spawn new worker',
+            ['category' => get_class($this)]
+        );
+
+        $this->spawnWorker();
+    }
+
+    /**
+     * Whether the next worker must be reserved for child jobs.
+     *
+     * A parent job occupies its worker until all its children are done. The last free slot
+     * never accepts root jobs, otherwise parents may occupy all slots and wait forever.
+     */
+    protected function needsChildWorker(): bool
+    {
+        if (self::PM_ONDEMAND === $this->pm) {
+            return false;
+        }
+
+        $slots = self::PM_STATIC === $this->pm ? $this->min_children : $this->max_children;
+
+        return $slots > 1
+            && (null === $this->child_worker || !isset($this->forks[$this->child_worker]))
+            && $this->count() >= $slots - 1;
     }
 
     /**
@@ -440,6 +517,7 @@ class WorkerManager
         // Block SIGCHLD until the fork is registered in $this->forks: a worker which exits
         // immediately would otherwise be reaped before it is known and leave a stale entry.
         $blocked = $this->blockSigchld();
+        $childJobsOnly = null === $job && $this->needsChildWorker();
         $pid = pcntl_fork();
 
         if (-1 === $pid) {
@@ -457,6 +535,7 @@ class WorkerManager
                 $worker = $this->factory->buildWorker($id);
 
                 if (null === $job) {
+                    $worker->setChildJobsOnly($childJobsOnly);
                     $worker->processAll();
                 } else {
                     $worker->processOne($job);
@@ -475,6 +554,11 @@ class WorkerManager
         }
 
         $this->forks[(string) $id] = $pid;
+
+        if ($childJobsOnly) {
+            $this->child_worker = (string) $id;
+        }
+
         $this->unblockSigchld($blocked);
 
         // Informational event only, a lost event must not affect the worker.
