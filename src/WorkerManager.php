@@ -313,7 +313,7 @@ class WorkerManager
     }
 
     /**
-     * Spawn a worker if jobs are waiting and max_children is not reached.
+     * Spawn a worker if jobs are waiting (or postponed and overdue) and max_children is not reached.
      *
      * New workers are otherwise only spawned by job events. If a worker gets killed while jobs
      * are already waiting there is no further event, and min_children may be satisfied by a
@@ -332,10 +332,20 @@ class WorkerManager
         try {
             $job = $this->db->{$this->scheduler->getJobQueue()}->findOne(
                 [
-                    'status' => JobInterface::STATUS_WAITING,
-                    'worker' => null,
                     'options.force_spawn' => ['$ne' => true],
-                    'created' => ['$lt' => new UTCDateTime((time() - 10) * 1000)],
+                    '$or' => [
+                        [
+                            'status' => JobInterface::STATUS_WAITING,
+                            'worker' => null,
+                            'created' => ['$lt' => new UTCDateTime((time() - 10) * 1000)],
+                        ],
+                        // Overdue postponed jobs are woken up by workers. The remaining worker may be
+                        // reserved for child jobs and never wakes up a postponed root job.
+                        [
+                            'status' => JobInterface::STATUS_POSTPONED,
+                            'options.at' => ['$lte' => time() - 10],
+                        ],
+                    ],
                 ],
                 ['projection' => ['_id' => 1]]
             );

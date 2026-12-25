@@ -258,10 +258,11 @@ class Worker
          */
         $jobs = $collection->find(
             $this->getJobTypeFilter() + [
-                'worker' => null,
+                // Postponed jobs are never owned by a worker, a worker which is still set is a leftover.
                 '$or' => [
                     [
                         'status' => JobInterface::STATUS_WAITING,
+                        'worker' => null,
                     ],
                     [
                         'status' => JobInterface::STATUS_POSTPONED,
@@ -355,11 +356,12 @@ class Worker
 
         $jobs = $collection->find(
             $this->getJobTypeFilter() + [
-                'worker' => null,
                 'options.force_spawn' => ['$ne' => true],
+                // Postponed jobs are never owned by a worker, a worker which is still set is a leftover.
                 '$or' => [
                     [
                         'status' => JobInterface::STATUS_WAITING,
+                        'worker' => null,
                         'created' => ['$lt' => new UTCDateTime(($now - 60) * 1000)],
                     ],
                     [
@@ -765,6 +767,12 @@ class Worker
         $set = [
             'status' => $status,
         ];
+
+        // Release the job together with the status change. If the worker gets killed before
+        // removeWorker(), the job would stay assigned to a worker which does not exist anymore.
+        if (JobInterface::STATUS_POSTPONED === $status) {
+            $set['worker'] = null;
+        }
 
         if ($status >= JobInterface::STATUS_DONE) {
             $set['ended'] = new UTCDateTime();
