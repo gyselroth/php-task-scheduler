@@ -371,6 +371,16 @@ class WorkerManager
     }
 
     /**
+     * Remove all worker assignments of a job.
+     */
+    protected function forgetJob(string $job): void
+    {
+        foreach (array_keys($this->job_map, $job, true) as $worker) {
+            unset($this->job_map[$worker]);
+        }
+    }
+
+    /**
      * Whether the next worker must be reserved for child jobs.
      *
      * A parent job occupies its worker until all its children are done. The last free slot
@@ -546,6 +556,7 @@ class WorkerManager
 
                 if (null === $job) {
                     $worker->setChildJobsOnly($childJobsOnly);
+                    $worker->setExitAfterFailure(true);
                     $worker->processAll();
                 } else {
                     $worker->processOne($job);
@@ -661,9 +672,14 @@ class WorkerManager
         switch ((int) $event['status']) {
             case JobInterface::STATUS_WAITING:
             case JobInterface::STATUS_POSTPONED:
+                // Not processed by any worker (anymore). A stale entry of the worker which postponed
+                // the job would get this worker killed if the job fails later on another worker.
+                $this->forgetJob((string) $event['_id']);
+
                 return $this->handleNewJob($event);
             case JobInterface::STATUS_PROCESSING:
                 if (isset($event['worker'])) {
+                    $this->forgetJob((string) $event['_id']);
                     $this->job_map[(string) $event['worker']] = (string) $event['_id'];
                 }
 
@@ -683,11 +699,20 @@ class WorkerManager
             case JobInterface::STATUS_CANCELED:
             case JobInterface::STATUS_FAILED:
             case JobInterface::STATUS_TIMEOUT:
-                $worker = array_search(
-                    (string) $event['_id'],
-                    $this->job_map,
-                    true
-                );
+                if (isset($event['worker'])) {
+                    // The job knows its worker. Ignore it if the worker already processes another job.
+                    $worker = (string) $event['worker'];
+
+                    if (($this->job_map[$worker] ?? null) !== (string) $event['_id']) {
+                        $worker = false;
+                    }
+                } else {
+                    $worker = array_search(
+                        (string) $event['_id'],
+                        $this->job_map,
+                        true
+                    );
+                }
 
                 if (false === $worker) {
                     return $this;
