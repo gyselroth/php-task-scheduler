@@ -96,6 +96,20 @@ class Worker
     protected $childJobsOnly = false;
 
     /**
+     * Do not accept another job after a failed one.
+     *
+     * @var bool
+     */
+    protected $exitAfterFailure = false;
+
+    /**
+     * Whether a job failed on this worker.
+     *
+     * @var bool
+     */
+    protected $failed = false;
+
+    /**
      * Init worker.
      */
     public function __construct(
@@ -120,6 +134,17 @@ class Worker
     public function setChildJobsOnly(bool $childJobsOnly): self
     {
         $this->childJobsOnly = $childJobsOnly;
+
+        return $this;
+    }
+
+    /**
+     * Exit after a failed job. The manager kills a worker as soon as its job failed, another job which
+     * was accepted in the meantime would be killed as well.
+     */
+    public function setExitAfterFailure(bool $exitAfterFailure): self
+    {
+        $this->exitAfterFailure = $exitAfterFailure;
 
         return $this;
     }
@@ -285,6 +310,10 @@ class Worker
         $nextPoll = time() + random_int(30, 40);
 
         while ($this->loop()) {
+            if ($this->exitAfterFailure && $this->failed) {
+                return;
+            }
+
             $this->processLocalQueue();
 
             if (time() >= $nextPoll) {
@@ -579,6 +608,10 @@ class Worker
             !isset($job['_id'], $job['status'])
             || !isset($job['options'])
         ) {
+            return false;
+        }
+
+        if ($this->exitAfterFailure && $this->failed) {
             return false;
         }
 
@@ -1329,6 +1362,7 @@ class Worker
             $this->current_job = null;
         } catch (JobTimeout $e) {
             pcntl_alarm(0);
+            $this->failed = true;
 
             /*
              * checkChildJobs() throws JobTimeout only after all children have
@@ -1408,6 +1442,7 @@ class Worker
             return $job['_id'];
         } catch (\Throwable $e) {
             pcntl_alarm(0);
+            $this->failed = true;
 
             $this->logger->error(
                 'failed execute job ['.$job['_id'].'] of type ['.$job['class'].'] on worker ['.$this->id.']',
