@@ -1,3 +1,10 @@
+## 5.1.2
+**Maintainer**: Sandro Aebischer <aebischer@gyselroth.com>\
+**Date**: Fri Dec 25 17:00:00 CET 2026
+
+### Feature
+* Reserve space for child-jobs
+
 ## 5.1.1
 **Maintainer**: Sandro Aebischer <aebischer@gyselroth.com>\
 **Date**: Thu Dec 24 13:15:00 CET 2026
